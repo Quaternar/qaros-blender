@@ -13,7 +13,7 @@ latest release, in the format of the other QAROS app releases (qaros-rerun):
     {"version": 1, "release": "0.4.0", "package": "qaros-blender",
      "assets": [{"name": "qaros_blender_anari-0.4.0.zip", "sha256": "...", "size": 123, "platform": "any",
                  "app_version": "0.4.0", "min_qaros_version": "0.9.0",
-                 "min_blender_version": "4.5.0", "max_blender_version": "5.2.99",
+                 "min_blender_version": "4.5.0", "max_blender_version": "5.99.99",
                  "addon_module": "qaros_anari"}]}
 
 `platform` is `any`: the add-on is pure Python and loads QAROS's own ANARI device. The file VERSION

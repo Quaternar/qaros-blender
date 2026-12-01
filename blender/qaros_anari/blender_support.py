@@ -2,9 +2,9 @@
 """The Blender versions the add-on supports. Plain Python: tools and tests read it without bpy."""
 
 MIN_BLENDER = (4, 5, 0)
-# Blender 5.3 crashes with the add-on. Raise this once a Blender above it is tested.
-MAX_BLENDER = (5, 2, 99)
-SUPPORTED_RANGE = "4.5–5.2"
+# Every Blender 5 release; Blender 6 is refused until it is tested.
+MAX_BLENDER = (5, 99, 99)
+SUPPORTED_RANGE = "4.5–5.x"
 
 
 def supported(version):

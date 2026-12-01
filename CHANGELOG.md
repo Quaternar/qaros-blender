@@ -8,6 +8,13 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Changed
+
+- Blender 5.3 and every later Blender 5 release are supported: the add-on starts there, and
+  `manifest.json` names 5.99.99 as the newest Blender, so the QAROS Visualizer's Blender tile offers
+  Install, Update and Launch for them. The 5.3 crash reported for 0.5.1 does not reproduce. Blender 6
+  is still refused until it is tested.
+
 ## [0.6.4] - 2026-11-25
 
 ### Fixed

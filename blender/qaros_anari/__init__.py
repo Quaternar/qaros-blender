@@ -1674,7 +1674,7 @@ def unregister_properties():
 
 def register():
     if not blender_support.supported(bpy.app.version):
-        # Blender 5.3 crashes with the add-on: refuse before anything is registered.
+        # An untested Blender: refuse before anything is registered.
         message = blender_support.unsupported_message(bpy.app.version)
         print(message, file=sys.stderr)
         raise RuntimeError(message)

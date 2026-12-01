@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The supported Blender range, 4.5 to 5.2: Blender 5.3 crashes with the add-on, so it refuses to register.
+"""The supported Blender range, 4.5 to every 5.x: outside it the add-on refuses to register.
 
     python tests/test_blender_support.py"""
 import ast
@@ -23,15 +23,15 @@ class BlenderSupportTest(unittest.TestCase):
         self.support = load("qaros_blender_support_test", ADDON / "blender_support.py")
 
     def test_range(self):
-        for version in ((4, 5, 0), (4, 5, 16), (4, 6, 0), (5, 0, 0), (5, 2, 0), (5, 2, 4)):
+        for version in ((4, 5, 0), (4, 5, 16), (4, 6, 0), (5, 0, 0), (5, 2, 4), (5, 3, 0), (5, 4, 1), (5, 99, 0)):
             self.assertTrue(self.support.supported(version), version)
-        for version in ((4, 4, 3), (5, 3, 0), (5, 3, 1), (5, 4, 0), (6, 0, 0)):
+        for version in ((4, 4, 3), (6, 0, 0), (6, 1, 0)):
             self.assertFalse(self.support.supported(version), version)
 
     def test_message_names_version_and_range(self):
-        message = self.support.unsupported_message((5, 3, 0, 1))
-        self.assertIn("Blender 5.3.0", message)
-        self.assertIn("4.5–5.2", message)
+        message = self.support.unsupported_message((6, 0, 0, 1))
+        self.assertIn("Blender 6.0.0", message)
+        self.assertIn("4.5–5.x", message)
 
     def test_register_refuses_unsupported_blender_before_registering_anything(self):
         """register() needs bpy, so read its source: the guard must be its first statement."""
