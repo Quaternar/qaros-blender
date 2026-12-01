@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-01
+
 ### Fixed
 
 - A two-hand zoom of the view keeps one speed: every 30 cm the hands move apart scales the scene by
