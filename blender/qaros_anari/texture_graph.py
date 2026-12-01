@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: MIT
+"""Image textures feeding a Principled BSDF's inputs, read from the node tree on Blender's UI
+thread into plain TextureReferences: which image, through which UV map, and what the nodes between
+the image and the input do to it, as far as an ANARI `image2D` sampler can repeat it.
+
+A sampler computes `outTransform @ texel(inTransform @ uv + inOffset) + outOffset`. The nodes this
+reads are the ones that fit that form exactly:
+
+| Between the image and the input | Sampler |
+|---|---|
+| UV Map node, Texture Coordinate's UV | which UV map the mesh sends |
+| Mapping (Point, Texture, Vector) on the image's Vector | `inTransform` |
+| Separate Color (RGB) / Separate RGB output | `outTransform` row picking the channel |
+| Image Color into a value input | `outTransform` row of Blender's luminance weights |
+| Image Alpha output | `outTransform` row picking alpha |
+| Mix (Color, Mix or Multiply) with a constant factor and a constant other colour | `outTransform` scale, `outOffset` |
+| Normal Map (Tangent space) into Normal | the image as a tangent-space normal map |
+
+Anything else (ramps, math, procedural textures, a linked factor) is not evaluated: the input keeps
+its constant fallback and the reason is reported."""
+from dataclasses import dataclass
+
+# mathutils is imported where it is used: the plain values here are also read outside Blender
+# (shading.py's unit tests import materials, which imports this module).
+
+# Blender converts a colour into a value with these weights (linear Rec. 709 luminance).
+LUMINANCE = (0.2126, 0.7152, 0.0722)
+EXTENSIONS = {"REPEAT": "repeat", "EXTEND": "clampToEdge", "MIRROR": "mirrorRepeat", "CLIP": "clampToEdge"}
+
+# Principled inputs that can take an image: (input key, socket name, pixel encoding, kind).
+# Colours are sent as sRGB bytes, data (values, normals) as linear bytes.
+INPUTS = (
+    ("base_color", "Base Color", "srgb", "colour"),
+    ("metallic", "Metallic", "linear", "value"),
+    ("roughness", "Roughness", "linear", "value"),
+    ("opacity", "Alpha", "linear", "value"),
+    ("emission", "Emission Color", "srgb", "colour"),
+    ("normal", "Normal", "linear", "normal"),
+)
+SOCKETS = {key: socket for key, socket, _encoding, _kind in INPUTS}
+
+
+@dataclass(frozen=True, slots=True)
+class TextureReference:
+    """One input's image in plain values. `source` identifies the image's pixels (world.image_source);
+    `encoding` how they are sent (`srgb` colour, `linear` data). `uv_map` is the UV map it reads
+    ("": the mesh's active render UV map). Transforms are column-major FLOAT32_MAT4 tuples, None
+    when the identity."""
+
+    source: tuple
+    uv_map: str = ""
+    interpolation: str = "linear"  # ANARI image2D filter: linear or nearest
+    extension: str = "repeat"  # ANARI wrap mode: repeat, clampToEdge or mirrorRepeat
+    encoding: str = "srgb"
+    in_transform: tuple | None = None
+    out_transform: tuple | None = None
+    out_offset: tuple | None = None
+
+    def apply(self, texel):
+        """The sampler's output for `texel` (linear RGBA): what the input sees for that texel."""
+        matrix = rows(self.out_transform) if self.out_transform else IDENTITY
+        offset = self.out_offset or (0.0, 0.0, 0.0, 0.0)
+        return tuple(sum(matrix[r][c] * texel[c] for c in range(4)) + offset[r] for r in range(4))
+
+
+IDENTITY = tuple(tuple(1.0 if r == c else 0.0 for c in range(4)) for r in range(4))
+
+
+def rows(column_major):
+    return tuple(tuple(column_major[c * 4 + r] for c in range(4)) for r in range(4))
+
+
+def column_major(matrix_rows):
+    return tuple(float(matrix_rows[r][c]) for c in range(4) for r in range(4))
+
+
+class Affine:
+    """out = matrix @ texel + offset, on RGBA."""
+
+    def __init__(self, matrix=IDENTITY, offset=(0.0, 0.0, 0.0, 0.0)):
+        self.matrix = tuple(tuple(float(v) for v in row) for row in matrix)
+        self.offset = tuple(float(v) for v in offset)
+
+    def after(self, inner):
+        """self ∘ inner: inner applied first."""
+        matrix = tuple(
+            tuple(sum(self.matrix[r][k] * inner.matrix[k][c] for k in range(4)) for c in range(4)) for r in range(4)
+        )
+        offset = tuple(sum(self.matrix[r][k] * inner.offset[k] for k in range(4)) + self.offset[r] for r in range(4))
+        return Affine(matrix, offset)
+
+    @property
+    def identity(self):
+        return self.matrix == IDENTITY and not any(self.offset)
+
+
+def diagonal(values):
+    return tuple(tuple(values[r] if r == c else 0.0 for c in range(4)) for r in range(4))
+
+
+def row_affine(weights):
+    """Every output channel the weighted sum `weights` of the texel: a value input reads channel x."""
+    return Affine(tuple(tuple(weights) for _ in range(4)))
+
+
+class Unsupported(Exception):
+    """A node the sampler cannot repeat; its message is the warning."""
+
+
+def upstream(socket):
+    """(node, output socket) feeding `socket` through reroutes, or None when unlinked."""
+    seen = set()
+    while socket is not None and socket.is_linked:
+        links = [link for link in socket.links if not link.is_muted]
+        if len(links) != 1:
+            raise Unsupported(f"{socket.name} has several or muted links")
+        link = links[0]
+        node = link.from_node
+        if node.as_pointer() in seen:
+            raise Unsupported(f"{socket.name} is fed by a cycle")
+        seen.add(node.as_pointer())
+        if node.mute:
+            raise Unsupported(f"{node.bl_label} feeding {socket.name} is muted")
+        if node.type != "REROUTE":
+            return node, link.from_socket
+        socket = node.inputs[0] if node.inputs else None
+    return None
+
+
+def constant_colour(socket):
+    if socket.is_linked:
+        raise Unsupported("a Mix whose other colour is linked")
+    return tuple(socket.default_value)[:3]
+
+
+def mix_affine(node, from_image_is_a, other):
+    """The Mix of the image (A or B) with the constant colour `other` by the node's constant factor."""
+    factor_socket = node.inputs.get("Factor_Float") or node.inputs.get("Fac")
+    if factor_socket is None:
+        factor_socket = next(s for s in node.inputs if s.name in ("Factor", "Fac"))
+    if factor_socket.is_linked:
+        raise Unsupported("a Mix with a linked factor")
+    f = min(1.0, max(0.0, float(factor_socket.default_value)))
+    c = other
+    if node.blend_type == "MIX":
+        if from_image_is_a:
+            return Affine(diagonal((1 - f, 1 - f, 1 - f, 1.0)), (f * c[0], f * c[1], f * c[2], 0.0))
+        return Affine(diagonal((f, f, f, 1.0)), ((1 - f) * c[0], (1 - f) * c[1], (1 - f) * c[2], 0.0))
+    if node.blend_type == "MULTIPLY":
+        if from_image_is_a:
+            return Affine(diagonal((1 - f + f * c[0], 1 - f + f * c[1], 1 - f + f * c[2], 1.0)))
+        return Affine(diagonal((f * c[0], f * c[1], f * c[2], 1.0)), ((1 - f) * c[0], (1 - f) * c[1], (1 - f) * c[2], 0.0))
+    raise Unsupported(f"a Mix in {node.blend_type.title()} mode")
+
+
+def mix_inputs(node):
+    """(A socket, B socket) of a Mix (Color) or a legacy MixRGB node, or None."""
+    if node.type == "MIX" and getattr(node, "data_type", "") == "RGBA":
+        by_id = {s.identifier: s for s in node.inputs}
+        return by_id.get("A_Color"), by_id.get("B_Color")
+    if node.type == "MIX_RGB":
+        return node.inputs.get("Color1"), node.inputs.get("Color2")
+    return None
+
+
+def colour_chain(socket):
+    """(Image Texture node, its output socket, Affine) feeding the colour `socket`, or None."""
+    found = upstream(socket)
+    if found is None:
+        return None
+    node, output = found
+    if node.type == "TEX_IMAGE":
+        if output.name == "Alpha":
+            return node, output, Affine(tuple((0.0, 0.0, 0.0, 1.0) if r < 3 else (0.0, 0.0, 0.0, 1.0) for r in range(4)))
+        return node, output, Affine()
+    pair = mix_inputs(node)
+    if pair is not None:
+        a, b = pair
+        if a is not None and a.is_linked and not (b is not None and b.is_linked):
+            inner = colour_chain(a)
+            return None if inner is None else (inner[0], inner[1], mix_affine(node, True, constant_colour(b)).after(inner[2]))
+        if b is not None and b.is_linked and not (a is not None and a.is_linked):
+            inner = colour_chain(b)
+            return None if inner is None else (inner[0], inner[1], mix_affine(node, False, constant_colour(a)).after(inner[2]))
+        if (a is not None and a.is_linked) and (b is not None and b.is_linked):
+            raise Unsupported("a Mix of two linked colours")
+        raise Unsupported("a Mix with no image")
+    raise Unsupported(f"{node.bl_label} is not evaluated")
+
+
+CHANNELS = {"Red": 0, "R": 0, "Green": 1, "G": 1, "Blue": 2, "B": 2}
+
+
+def value_chain(socket):
+    """(Image Texture node, output socket, Affine whose x is the value) feeding a value `socket`."""
+    found = upstream(socket)
+    if found is None:
+        return None
+    node, output = found
+    if node.type in ("SEPARATE_COLOR", "SEPRGB"):
+        if node.type == "SEPARATE_COLOR" and node.mode != "RGB":
+            raise Unsupported(f"Separate Color in {node.mode} mode")
+        channel = CHANNELS.get(output.name)
+        if channel is None:
+            raise Unsupported(f"Separate Color output {output.name}")
+        inner = colour_chain(node.inputs[0])
+        if inner is None:
+            return None
+        pick = tuple(1.0 if c == channel else 0.0 for c in range(4))
+        return inner[0], inner[1], row_affine(pick).after(inner[2])
+    if node.type == "TEX_IMAGE":
+        weights = (0.0, 0.0, 0.0, 1.0) if output.name == "Alpha" else (*LUMINANCE, 0.0)
+        return node, output, row_affine(weights)
+    if mix_inputs(node) is not None:
+        inner = colour_chain(socket)
+        return None if inner is None else (inner[0], inner[1], row_affine((*LUMINANCE, 0.0)).after(inner[2]))
+    raise Unsupported(f"{node.bl_label} is not evaluated")
+
+
+def normal_chain(socket, warnings):
+    found = upstream(socket)
+    if found is None:
+        return None, ""
+    node, _output = found
+    if node.type != "NORMAL_MAP":
+        raise Unsupported(f"{node.bl_label} into Normal is not evaluated; only a Normal Map node is")
+    if node.space != "TANGENT":
+        raise Unsupported(f"a Normal Map in {node.space.title()} space; only Tangent space is streamed")
+    strength = node.inputs.get("Strength")
+    if strength is not None and (strength.is_linked or abs(strength.default_value - 1.0) > 1e-6):
+        warnings.append("Normal Map strength other than 1 is drawn at 1.")
+    inner = colour_chain(node.inputs.get("Color"))
+    return inner, node.uv_map
+
+
+def vector_chain(texture):
+    """(UV map name, inTransform column-major or None) of the Image Texture's Vector input."""
+    from mathutils import Matrix
+
+    socket = texture.inputs.get("Vector")
+    transform = Matrix.Identity(4)
+    uv_map = ""
+    while socket is not None:
+        found = upstream(socket)
+        if found is None:
+            break
+        node, output = found
+        if node.type == "MAPPING":
+            transform = transform @ mapping_matrix(node)
+            socket = node.inputs.get("Vector")
+            continue
+        if node.type == "UVMAP":
+            uv_map = node.uv_map
+        elif node.type == "TEX_COORD" and output.name == "UV":
+            pass
+        else:
+            raise Unsupported(f"texture coordinates from {node.bl_label} ({output.name}); only UV maps are streamed")
+        break
+    if transform == Matrix.Identity(4):
+        return uv_map, None
+    return uv_map, column_major(transform)
+
+
+def mapping_matrix(node):
+    from mathutils import Euler, Matrix, Vector
+
+    def value(name, default):
+        socket = node.inputs.get(name)
+        if socket is None or not socket.enabled:
+            return Vector(default)
+        if socket.is_linked:
+            raise Unsupported(f"a Mapping whose {name} is linked")
+        return Vector(socket.default_value)
+
+    location = value("Location", (0.0, 0.0, 0.0))
+    rotation = Euler(value("Rotation", (0.0, 0.0, 0.0)), "XYZ")
+    scale = value("Scale", (1.0, 1.0, 1.0))
+    if node.vector_type == "POINT":
+        return Matrix.LocRotScale(location, rotation, scale)
+    if node.vector_type == "VECTOR":
+        return Matrix.LocRotScale(None, rotation, scale)
+    if node.vector_type == "TEXTURE":
+        return Matrix.LocRotScale(location, rotation, scale).inverted_safe()
+    raise Unsupported(f"a Mapping of type {node.vector_type.title()}")
+
+
+def principled_textures(shader, warnings):
+    """((input key, TextureReference), ...) for every Principled input an image feeds, and the input
+    keys whose link was reported here (their constant fallback needs no second warning)."""
+    from .world import image_source  # world holds the image helpers; imported late, it is heavy
+
+    found = []
+    reported = set()
+    for key, socket_name, encoding, kind in INPUTS:
+        socket = shader.inputs.get(socket_name)
+        if socket is None or not socket.is_linked:
+            continue
+        uv_override = ""
+        try:
+            if kind == "colour":
+                chain = colour_chain(socket)
+            elif kind == "value":
+                chain = value_chain(socket)
+            else:
+                chain, uv_override = normal_chain(socket, warnings)
+            if chain is None:
+                continue
+            texture, _output, affine = chain
+            image = texture.image
+            if image is None:
+                raise Unsupported("its Image Texture has no image")
+            uv_map, in_transform = vector_chain(texture)
+        except Unsupported as reason:
+            warnings.append(f"{socket_name} is linked; {reason}; using its constant value.")
+            reported.add(key)
+            continue
+        if texture.projection != "FLAT":
+            warnings.append(f"{socket_name}: Image Texture projection {texture.projection.title()} is drawn as Flat.")
+        found.append((key, TextureReference(
+            source=image_source(image),
+            uv_map=uv_map or uv_override,
+            interpolation="nearest" if texture.interpolation == "Closest" else "linear",
+            extension=EXTENSIONS.get(texture.extension, "repeat"),
+            encoding=encoding,
+            in_transform=in_transform,
+            out_transform=None if affine.identity else column_major(affine.matrix),
+            out_offset=None if affine.identity or not any(affine.offset) else affine.offset,
+        )))
+        reported.add(key)
+    return tuple(found), reported

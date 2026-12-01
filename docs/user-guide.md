@@ -216,15 +216,16 @@ Blender's own **File → Import → Universal Scene Description** gets the first
 
 ## Materials
 
-The add-on streams each material's **Principled BSDF** that feeds **Surface** on the active **Material Output** (target **All**); reroutes in between are fine. The inputs' constant values are read, and an **Image Texture** on **Base Color**.
+The add-on streams each material's **Principled BSDF** that feeds **Surface** on the active **Material Output** (target **All**); reroutes in between are fine. The inputs' constant values are read, and images on them ([Image textures](#image-textures)).
 
-| Principled input | Streamed as | When linked to a node or texture |
+| Principled input | Streamed as | When linked to another node |
 |---|---|---|
-| **Base Color** | surface colour | an **Image Texture**: its image (below); any other node: the material's viewport colour |
+| **Base Color** | surface colour | the material's viewport colour |
 | **Metallic** | metalness | non-metallic |
 | **Roughness** | roughness | 0.5 |
 | **Alpha** | transparency (coverage) | opaque |
 | **Emission Color** × **Emission Strength** | self-illumination | no emission |
+| **Normal** | a normal map ([Image textures](#image-textures)) | the mesh's normals |
 
 What each backend shows:
 
@@ -234,17 +235,30 @@ What each backend shows:
 | Metallic, Roughness, Emission | yes | no (matte) | yes | yes, or no with **VisRTX materials** Matte |
 | Alpha | yes | yes | no (opaque) | yes |
 
-- **Image textures:** an **Image Texture** node feeding **Base Color** (directly or through reroutes) shows its image, on VisGL, VisRTX and Helide.
-  - UVs: the map a **UV Map** node on the image's **Vector** names, else the mesh's active render UV map, as Blender does.
-  - **Closest** interpolation and the **Extend** and **Mirror** extensions carry over.
-  - Shown in **Material Preview** and **Rendered** shading; **Solid** shows no images.
-  - An image is averaged down to at most 4096 pixels a side and read once per stream: restart streaming to see a repainted image.
-  - Not followed: images on other inputs, and nodes between the image and **Base Color** (Mix, ramps, Mapping). A backend without image support shows the image's mean colour, with a note in **Diagnostics**.
 - **Material with nodes off,** or a shader other than a Principled BSDF (mix shaders, groups): the viewport display colour and alpha, with a note in **Diagnostics**.
 - **Lights:** a sun stays a sun; point, spot and area lamps become point lights. A scene without lamps gets one sun. **Ambient light** lights the faces lamps miss.
 - **World:** an **Environment Texture** (equirectangular image, for example an HDRI) on the World's **Background**, with its **Strength** and the rotation of a **Mapping** node, or the Background's plain colour, becomes an environment light that lights and reflects in the scene without being drawn behind it: metal reflects it as in EEVEE. In **Material Preview** (and **Rendered** with the viewport's **World** option off) Blender lights the viewport with its studio HDRI instead, and so does the stream, with the HDRI's intensity and rotation. Only **VisGL** of a QAROS that has its environment light gets it; on VisRTX, OSPRay and an older QAROS the World is left out without a message (the console says `world: not streamed`), and metal reflects only the lamps and the ambient light.
-- **Not streamed:** images on inputs other than Base Color, procedural textures, vertex colours, normal and bump maps, transmission and glass, coat, sheen, subsurface and the other advanced Principled inputs.
+- **Not streamed:** procedural textures, vertex colours, bump and displacement, transmission and glass, coat, sheen, subsurface and the other advanced Principled inputs.
 - Shading follows the backend, so the picture does not match Blender's viewport, EEVEE or Cycles exactly.
+
+### Image textures
+
+An **Image Texture** node shows its image in QAROS on these inputs:
+
+| Input | How to connect it | VisGL | VisRTX | Helide | OSPRay |
+|---|---|---|---|---|---|
+| **Base Color** | image **Color** | yes | yes | yes | not checked |
+| **Metallic**, **Roughness** | image **Color**, or one channel through **Separate Color** | yes | yes | no | no |
+| **Alpha** | image **Alpha** (cut-outs, leaves) | yes | yes | no | not checked |
+| **Emission Color** | image **Color**; **Emission Strength** multiplies it | yes | yes | no | no |
+| **Normal** | image **Color** (Non-Color) → **Normal Map** (Tangent Space) | no | yes | no | no |
+
+- **Between the image and the input,** these carry over: reroutes, **Separate Color** (RGB), a **Mix** (Mix or Multiply) with a constant factor and a constant other colour, and **Mapping** on the image's **Vector** (tiling, offset, rotation). Anything else (ramps, math, Hue/Saturation, procedural textures) is not followed: the input keeps its constant value, and **Diagnostics** names the node.
+- **UVs:** the map a **UV Map** node names, else the mesh's active render UV map, as Blender does. One UV map per material.
+- **Closest** interpolation and the **Extend** and **Mirror** extensions carry over.
+- Shown in **Material Preview** and **Rendered** shading, and in **Solid** with **Color: Texture** (Base Color only).
+- **Painting** an image updates the stream within a moment (at most about three times a second for large images).
+- An image is averaged down to at most 4096 pixels a side. Where a renderer cannot draw an input's image it shows the image's average, with a note in **Diagnostics**.
 
 ## Troubleshooting
 
@@ -259,8 +273,9 @@ What each backend shows:
 | Metal looks matte compared with Blender's viewport | Blender's **Material Preview** lights metal with a studio HDRI; the stream has no environment to reflect. Add lamps where the reflections should come from. |
 | Grain on VisRTX | Physically based materials on VisRTX sample the ambient light at random. Set **VisRTX materials** to Matte, or use VisGL. |
 | Editing a Principled node changes nothing | Make sure it feeds **Surface** of the active **Material Output** (target **All**); unconnected nodes are ignored. Set the value directly on the node instead of linking it. |
-| A colour turns into the viewport colour | The input is linked to a node other than an **Image Texture** on Base Color (a Mix, a ramp, a Mapping in between). Set a constant value, or link the Image Texture straight to Base Color. |
-| A textured object shows one flat colour | Use **Material Preview** or **Rendered** shading (Solid shows no images), check the image file is found, and that the mesh has a UV map. |
+| A colour turns into the viewport colour | The input is linked through a node the stream does not follow ([Image textures](#image-textures)); **Diagnostics** names it. Set a constant value, or link the Image Texture more directly. |
+| A textured object shows one flat colour | Use **Material Preview** or **Rendered** shading (Solid shows images only with **Color: Texture**), check the image file is found, and that the mesh has a UV map. |
+| A normal map shows no relief | Normal maps show on **VisRTX** only. Choose it under **Renderer**, and check the **Normal Map** node is in Tangent Space. |
 | Alpha stays opaque | **Diagnostics** says **Backend lacks alpha blending** (Helide). Use VisGL or OSPRay. |
 | Part of the scene is missing | It lies outside the app volume or beyond **Far**. Move or scale the volume, or change **Scale** or **Far**. |
 | The scene is tiny or huge | The app volume kept the scale it had from earlier. Stream into a new **App volume** name after setting **Scale** (room metres per Blender unit). |

@@ -1,21 +1,10 @@
 # SPDX-License-Identifier: MIT
 """Plain material values copied on Blender's UI thread, with no Blender references in snapshots."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 from . import anari, blender_support
-
-
-@dataclass(frozen=True, slots=True)
-class TextureReference:
-    """An Image Texture node feeding Base Color, in plain values. `source` identifies the image's
-    pixels (world.image_source): a new file, size or colour space makes a new texture. `uv_map` is
-    the UV map it reads ("": the mesh's active render UV map, as Blender's default)."""
-
-    source: tuple
-    uv_map: str = ""
-    interpolation: str = "linear"  # ANARI image2D filter: linear or nearest
-    extension: str = "repeat"  # ANARI wrap mode: repeat, clampToEdge or mirrorRepeat
+from .texture_graph import SOCKETS, Affine, TextureReference, column_major, diagonal, rows  # noqa: F401
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,13 +19,21 @@ class MaterialDescription:
     warnings: tuple[str, ...] = ()
     # Material > Viewport Display > Color: what Blender's Solid shading draws (shading.py).
     viewport_color: tuple[float, float, float] = (0.8, 0.8, 0.8)
-    # Base Color from an image (None: the constant base_color). base_color then holds the image's
-    # mean colour once its pixels are read: what a backend without image samplers draws.
-    base_color_texture: TextureReference | None = None
+    # Images feeding inputs: ((input key, TextureReference), ...), keys from texture_graph.INPUTS.
+    # Each textured input's constant then holds what the image gives on average, once its pixels
+    # are read (SceneCapture): what a backend without image samplers draws.
+    textures: tuple = ()
 
     @property
     def emissive(self):
         return tuple(component * self.emission_strength for component in self.emission_color)
+
+    def texture(self, key):
+        return next((texture for name, texture in self.textures if name == key), None)
+
+    @property
+    def base_color_texture(self):
+        return self.texture("base_color")
 
 
 FALLBACK_MATERIAL = MaterialDescription()
@@ -105,60 +102,15 @@ def principled_shader(tree):
     return None, "Surface shader path has no input; using viewport colour."
 
 
-EXTENSIONS = {"REPEAT": "repeat", "EXTEND": "clampToEdge", "MIRROR": "mirrorRepeat"}
-
-
-def linked_node(socket):
-    """The node feeding `socket` through reroutes, or None when unlinked, muted or ambiguous."""
-    seen = set()
-    while socket is not None and socket.is_linked:
-        links = [link for link in socket.links if not link.is_muted]
-        if len(links) != 1:
-            return None
-        node = links[0].from_node
-        if node.as_pointer() in seen or node.mute:
-            return None
-        seen.add(node.as_pointer())
-        if node.type != "REROUTE":
-            return node
-        socket = node.inputs[0] if node.inputs else None
-    return None
-
-
-def base_color_texture(node, warnings):
-    """The TextureReference of an Image Texture node feeding `node`'s Base Color, or None. Only
-    the image's colour output, read through a UV map, is followed: a Mix, a ramp or a Mapping in
-    between are not evaluated."""
-    socket = node.inputs.get("Base Color")
-    texture = linked_node(socket)
-    if texture is None or texture.type != "TEX_IMAGE":
-        return None  # constant_input reports the linked Base Color
-    direct = [link for link in socket.links if not link.is_muted and link.from_node == texture]
-    if direct and direct[0].from_socket.name == "Alpha":
-        warnings.append("Base Color uses the image's Alpha output; drawing its colour.")
-    image = texture.image
-    if image is None:
-        warnings.append("Image Texture has no image; using viewport colour.")
-        return None
-    if image.source not in ("FILE", "GENERATED"):
-        warnings.append(f"Image '{image.name}' is a {image.source.lower()} image; using its first frame.")
-    if texture.projection != "FLAT":
-        warnings.append(f"Image Texture projection {texture.projection} is drawn as Flat.")
-    uv_map = ""
-    vector = linked_node(texture.inputs.get("Vector"))
-    if vector is not None:
-        if vector.type == "UVMAP":
-            uv_map = vector.uv_map
-        else:
-            warnings.append(f"Texture coordinates from {vector.bl_label} are not evaluated; using the UV map.")
-    from .world import image_source  # world imports numpy-heavy helpers; keep this module light
-
-    return TextureReference(
-        source=image_source(image),
-        uv_map=uv_map,
-        interpolation="nearest" if texture.interpolation == "Closest" else "linear",
-        extension=EXTENSIONS.get(texture.extension, "repeat"),
-    )
+def scaled(texture, factor):
+    """`texture` with its RGB output multiplied by `factor` (Emission Strength)."""
+    if factor == 1.0:
+        return texture
+    inner = Affine(rows(texture.out_transform) if texture.out_transform else Affine().matrix,
+                   texture.out_offset or (0.0, 0.0, 0.0, 0.0))
+    outer = Affine(diagonal((factor, factor, factor, 1.0))).after(inner)
+    return replace(texture, out_transform=column_major(outer.matrix),
+                   out_offset=outer.offset if any(outer.offset) else None)
 
 
 def material_description(material):
@@ -180,27 +132,46 @@ def material_description(material):
             viewport_color=viewport[:3],
         )
     warnings = []
-    texture = base_color_texture(node, warnings)
-    if texture is not None:
-        base_color = viewport[:3]  # replaced by the image's mean colour once its pixels are read
-    else:
-        base_color = tuple(constant_input(node, "Base Color", viewport, warnings, "viewport colour"))[:3]
-    opacity = scalar_input(node, "Alpha", 1.0, warnings, "full opacity", 1.0)
-    metallic = scalar_input(node, "Metallic", 0.0, warnings, "non-metallic", 1.0)
-    roughness = scalar_input(node, "Roughness", 0.5, warnings, "roughness 0.5", 1.0)
+    from .texture_graph import principled_textures  # needs mathutils: Blender only
+
+    textures, reported = principled_textures(node, warnings)
+    textures = dict(textures)
+
+    def sink(key):
+        """Where a linked input's "is linked" warning goes: nowhere when it was reported already."""
+        return [] if key in reported else warnings
+
+    # A textured input's constant is a placeholder until the image's pixels are read (SceneCapture).
+    base_color = tuple(constant_input(node, "Base Color", viewport, sink("base_color"), "viewport colour"))[:3]
+    if "base_color" in textures:
+        base_color = viewport[:3]
+    opacity = scalar_input(node, "Alpha", 1.0, sink("opacity"), "full opacity", 1.0)
+    metallic = scalar_input(node, "Metallic", 0.0, sink("metallic"), "non-metallic", 1.0)
+    roughness = scalar_input(node, "Roughness", 0.5, sink("roughness"), "roughness 0.5", 1.0)
     emission_color = tuple(constant_input(
-        node, "Emission Color", (0.0, 0.0, 0.0), warnings, "no emission"
+        node, "Emission Color", (0.0, 0.0, 0.0), sink("emission"), "no emission"
     ))[:3]
     emission_strength = scalar_input(node, "Emission Strength", 1.0, warnings, "no emission")
-    if any(
-        socket is not None and socket.is_linked
-        for socket in (node.inputs.get("Emission Color"), node.inputs.get("Emission Strength"))
-    ):
+    strength_socket = node.inputs.get("Emission Strength")
+    if strength_socket is not None and strength_socket.is_linked:
         emission_color, emission_strength = (0.0, 0.0, 0.0), 0.0
+        textures.pop("emission", None)
+    elif "emission" in textures:
+        # The strength goes into the image's sampler; the constant stays a placeholder.
+        textures["emission"] = scaled(textures["emission"], emission_strength)
+        emission_color, emission_strength = (0.0, 0.0, 0.0), 1.0
+    else:
+        socket = node.inputs.get("Emission Color")
+        if socket is not None and socket.is_linked:
+            emission_color, emission_strength = (0.0, 0.0, 0.0), 0.0
+    uv_maps = {texture.uv_map for texture in textures.values()}
+    if len(uv_maps) > 1:
+        first = next(iter(textures.values())).uv_map or "the active render UV map"
+        warnings.append(f"Images read different UV maps; all are drawn through {first}.")
     return MaterialDescription(
         base_color, opacity, metallic, roughness, emission_color, emission_strength,
         is_principled=True, warnings=tuple(warnings), viewport_color=viewport[:3],
-        base_color_texture=texture,
+        textures=tuple(textures.items()),
     )
 
 
@@ -214,40 +185,66 @@ def material_export(description, preferred):
     """Choose a cached model and its typed parameters without making any ANARI calls."""
     support = preferred.matte if not description.is_principled and preferred.matte is not None else preferred
     warnings = []
-    texture = description.base_color_texture
-    if texture is not None and support.supports_textures:
-        # The value is the TextureReference: SceneMirror swaps in that image's sampler.
+
+    def sampled(key, name):
+        """The input's image when this model can sample it into `name`, else None (with the reason)."""
+        texture = description.texture(key)
+        if texture is None:
+            return None
+        if support.image_samplers and support.supports(name, anari.SAMPLER):
+            return texture
+        if not support.image_samplers:
+            reason = "Backend cannot draw image textures"
+        else:
+            reason = f"Backend cannot draw an image on {name}"
+        what = "drawn flat" if key == "normal" else "using the image's average"
+        warnings.append(f"{reason}; {SOCKETS[key]} {what}.")
+        return None
+
+    # A TextureReference value stands for its sampler: SceneMirror swaps the sampler in.
+    texture = sampled("base_color", support.color_parameter)
+    if texture is not None:
         parameters = [(support.color_parameter, anari.SAMPLER, texture)]
     else:
-        if texture is not None:
-            warnings.append("Backend cannot draw image textures; using the image's mean colour.")
         parameters = [(support.color_parameter, anari.FLOAT32_VEC3, description.base_color)]
+    opacity_texture = sampled("opacity", "opacity") if support.supports_blend else None
+    if description.texture("opacity") is not None and not support.supports_blend:
+        warnings.append("Backend cannot represent alpha blending; Alpha's image is drawn opaque.")
     opacity = description.opacity
     if opacity < 1.0 and not support.supports_blend:
         opacity = 1.0
         warnings.append("Backend cannot represent alpha blending; using an opaque approximation.")
-    if support.supports("opacity", anari.FLOAT32):
+    if opacity_texture is not None:
+        parameters.append(("opacity", anari.SAMPLER, opacity_texture))
+    elif support.supports("opacity", anari.FLOAT32):
         parameters.append(("opacity", anari.FLOAT32, opacity))
     if support.supports("alphaMode", anari.STRING):
-        if opacity == 1.0 and "opaque" in support.alpha_modes:
+        if opacity_texture is None and opacity == 1.0 and "opaque" in support.alpha_modes:
             parameters.append(("alphaMode", anari.STRING, "opaque"))
         elif support.supports_blend:
             parameters.append(("alphaMode", anari.STRING, "blend"))
     if support.subtype == "physicallyBased":
-        for name, data_type, value in (
-            ("metallic", anari.FLOAT32, description.metallic),
-            ("roughness", anari.FLOAT32, description.roughness),
-            ("emissive", anari.FLOAT32_VEC3, description.emissive),
+        for key, name, data_type, value in (
+            ("metallic", "metallic", anari.FLOAT32, description.metallic),
+            ("roughness", "roughness", anari.FLOAT32, description.roughness),
+            ("emission", "emissive", anari.FLOAT32_VEC3, description.emissive),
         ):
-            if support.supports(name, data_type):
+            texture = sampled(key, name)
+            if texture is not None:
+                parameters.append((name, anari.SAMPLER, texture))
+            elif support.supports(name, data_type):
                 parameters.append((name, data_type, value))
             else:
                 warnings.append(f"Backend cannot set {name}; using its renderer default.")
+        texture = sampled("normal", "normal")
+        if texture is not None:
+            parameters.append(("normal", anari.SAMPLER, texture))
     elif description.is_principled:
         for requested, name in (
-            (description.metallic != 0.0, "metallic"),
-            (description.roughness != 0.5, "roughness"),
-            (any(description.emissive), "emission"),
+            (description.metallic != 0.0 or description.texture("metallic"), "metallic"),
+            (description.roughness != 0.5 or description.texture("roughness"), "roughness"),
+            (any(description.emissive) or description.texture("emission"), "emission"),
+            (description.texture("normal"), "the normal map"),
         ):
             if requested:
                 warnings.append(f"Backend uses matte materials; {name} is approximated by diffuse colour.")

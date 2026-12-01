@@ -58,10 +58,14 @@ class TextureDevice:
     """Records objects and typed writes; advertises samplers when `samplers` is True."""
 
     def __init__(self, samplers=True):
-        parameters = [("baseColor", anari.FLOAT32_VEC3), ("opacity", anari.FLOAT32)]
-        if samplers:
-            parameters.append(("baseColor", anari.SAMPLER))
-        self.support = anari.MaterialSupport("physicallyBased", parameters, (), image_samplers=samplers)
+        parameters = [("baseColor", anari.FLOAT32_VEC3), ("opacity", anari.FLOAT32), ("alphaMode", anari.STRING),
+                      ("metallic", anari.FLOAT32), ("roughness", anari.FLOAT32), ("emissive", anari.FLOAT32_VEC3)]
+        if samplers:  # as VisGL and VisRTX advertise them
+            parameters += [(name, anari.SAMPLER) for name in ("baseColor", "opacity", "metallic", "roughness",
+                                                               "emissive", "normal")]
+        self.support = anari.MaterialSupport(
+            "physicallyBased", parameters, ("opaque", "blend"), image_samplers=samplers
+        )
         self.objects = {}
 
     def material_support(self):
@@ -128,7 +132,8 @@ class DescriptionTests(unittest.TestCase):
         tree.links.new(mix.outputs["Result"], tree.nodes["Principled BSDF"].inputs["Base Color"])
         description = materials.material_description(material)
         self.assertIsNone(description.base_color_texture)
-        self.assertEqual(description.warnings, ("Base Color is linked; using viewport colour.",))
+        self.assertEqual(description.warnings, ("Base Color is linked; a Mix with no image; using its constant value.",))
+        np.testing.assert_allclose(description.base_color, (0.8, 0.8, 0.8), atol=1e-6)
 
     def test_an_image_node_without_an_image_uses_the_viewport_colour(self):
         material = textured_material("Tex", self.img)
@@ -136,6 +141,109 @@ class DescriptionTests(unittest.TestCase):
         description = materials.material_description(material)
         self.assertIsNone(description.base_color_texture)
         self.assertIn("no image", description.warnings[0])
+
+
+def node(material, kind):
+    return material.node_tree.nodes.new(kind)
+
+
+def link(material, output, socket):
+    material.node_tree.links.new(output, socket)
+
+
+def shader(material):
+    return material.node_tree.nodes["Principled BSDF"]
+
+
+def image_node(material):
+    return next(n for n in material.node_tree.nodes if n.type == "TEX_IMAGE")
+
+
+class GraphTests(unittest.TestCase):
+    """The nodes between an image and an input become the sampler's transforms."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.img = image("Checker")
+        self.material = textured_material("Tex", self.img)
+
+    def description(self):
+        return materials.material_description(self.material)
+
+    def test_separate_color_channels_feed_metallic_and_roughness(self):
+        separate = node(self.material, "ShaderNodeSeparateColor")
+        link(self.material, image_node(self.material).outputs["Color"], separate.inputs["Color"])
+        link(self.material, separate.outputs["Green"], shader(self.material).inputs["Roughness"])
+        link(self.material, separate.outputs["Blue"], shader(self.material).inputs["Metallic"])
+        description = self.description()
+        roughness, metallic = description.texture("roughness"), description.texture("metallic")
+        self.assertEqual((roughness.encoding, metallic.encoding), ("linear", "linear"))
+        self.assertEqual(roughness.apply((0.1, 0.6, 0.3, 1.0))[0], 0.6)
+        self.assertEqual(metallic.apply((0.1, 0.6, 0.3, 1.0))[0], 0.3)
+        self.assertFalse(description.warnings)
+
+    def test_image_colour_into_a_value_is_its_luminance(self):
+        link(self.material, image_node(self.material).outputs["Color"], shader(self.material).inputs["Roughness"])
+        value = self.description().texture("roughness").apply((1.0, 0.0, 0.0, 1.0))[0]
+        self.assertAlmostEqual(value, 0.2126, places=4)
+
+    def test_image_alpha_feeds_opacity(self):
+        link(self.material, image_node(self.material).outputs["Alpha"], shader(self.material).inputs["Alpha"])
+        self.assertEqual(self.description().texture("opacity").apply((0.0, 0.0, 0.0, 0.25))[0], 0.25)
+
+    def test_mapping_becomes_the_input_transform(self):
+        mapping = node(self.material, "ShaderNodeMapping")
+        coordinates = node(self.material, "ShaderNodeTexCoord")
+        mapping.inputs["Scale"].default_value = (4.0, 2.0, 1.0)
+        mapping.inputs["Location"].default_value = (0.5, 0.0, 0.0)
+        link(self.material, coordinates.outputs["UV"], mapping.inputs["Vector"])
+        link(self.material, mapping.outputs["Vector"], image_node(self.material).inputs["Vector"])
+        matrix = materials.rows(self.description().base_color_texture.in_transform)
+        self.assertEqual((matrix[0][0], matrix[1][1], matrix[0][3]), (4.0, 2.0, 0.5))
+
+    def test_a_mix_with_a_constant_colour_becomes_the_output_transform(self):
+        mix = node(self.material, "ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "MULTIPLY"
+        by_id = {s.identifier: s for s in mix.inputs}
+        by_id["Factor_Float"].default_value = 1.0
+        by_id["B_Color"].default_value = (0.5, 1.0, 0.25, 1.0)
+        link(self.material, image_node(self.material).outputs["Color"], by_id["A_Color"])
+        link(self.material, mix.outputs["Result"], shader(self.material).inputs["Base Color"])
+        texture = self.description().base_color_texture
+        self.assertEqual(texture.apply((1.0, 1.0, 1.0, 1.0))[:3], (0.5, 1.0, 0.25))
+
+    def test_emission_strength_scales_the_emission_image(self):
+        link(self.material, image_node(self.material).outputs["Color"], shader(self.material).inputs["Emission Color"])
+        shader(self.material).inputs["Emission Strength"].default_value = 3.0
+        description = self.description()
+        self.assertEqual(description.texture("emission").apply((0.5, 0.5, 0.5, 1.0))[:3], (1.5, 1.5, 1.5))
+        self.assertEqual(description.emission_strength, 1.0)
+
+    def test_a_normal_map_feeds_normal(self):
+        normal_map = node(self.material, "ShaderNodeNormalMap")
+        link(self.material, image_node(self.material).outputs["Color"], normal_map.inputs["Color"])
+        link(self.material, normal_map.outputs["Normal"], shader(self.material).inputs["Normal"])
+        texture = self.description().texture("normal")
+        self.assertEqual(texture.encoding, "linear")
+
+    def test_unevaluated_nodes_are_reported_once_each(self):
+        value = node(self.material, "ShaderNodeValue")
+        link(self.material, value.outputs[0], shader(self.material).inputs["Metallic"])
+        ramp = node(self.material, "ShaderNodeValToRGB")
+        link(self.material, ramp.outputs["Color"], shader(self.material).inputs["Base Color"])
+        warnings = self.description().warnings
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("Metallic is linked; Value is not evaluated", warnings[1])
+
+    def test_solid_texture_colour_keeps_the_base_color_image(self):
+        from qaros_anari import shading
+
+        description = self.description()
+        solid = shading.Shading(shading.SOLID, color_type="TEXTURE")
+        shaded = shading.shaded_description("Tex", description, solid)
+        self.assertEqual(shaded.base_color_texture, description.base_color_texture)
+        self.assertFalse(shaded.is_principled)
 
 
 class PixelTests(unittest.TestCase):
@@ -160,7 +268,19 @@ class PixelTests(unittest.TestCase):
         img = image("Big", (64, 32), (RED, BLUE))
         pixels = textures.texture_pixels(img, max_size=16)
         self.assertEqual((pixels.width, pixels.height), (16, 8))
-        np.testing.assert_allclose(pixels.mean, (0.5, 0.0, 0.5), atol=1e-3)
+        np.testing.assert_allclose(pixels.mean, (0.5, 0.0, 0.5, 1.0), atol=1e-3)
+
+    def test_data_images_are_sent_linear(self):
+        img = image("Rough", (4, 2), ((0.5, 0.5, 0.5, 1.0), BLUE))  # an sRGB image used as data
+        pixels = textures.texture_pixels(img, encoding="linear")
+        self.assertEqual(pixels.anari_type, anari.UFIXED8_VEC4)
+        data = np.frombuffer(pixels.data, dtype=np.uint8).reshape(2, 4, 4)
+        self.assertAlmostEqual(int(data[0, 0, 0]), 55, delta=1)  # sRGB 0.5 is linear 0.214
+        data_image = bpy.data.images.new("Data", 4, 2, alpha=True)
+        data_image.colorspace_settings.name = "Non-Color"  # before the pixels: a change resets them
+        data_image.pixels.foreach_set(np.tile(np.array((0.5, 0.5, 0.5, 1.0), dtype=np.float32), 8))
+        raw = np.frombuffer(textures.texture_pixels(data_image, encoding="linear").data, dtype=np.uint8).reshape(2, 4, 4)
+        self.assertAlmostEqual(int(raw[0, 0, 0]), 128, delta=1)  # non-colour data is sent as it is
 
 
 class MeshTests(unittest.TestCase):
@@ -210,8 +330,8 @@ class CaptureTests(unittest.TestCase):
 
     def test_pixels_are_sent_once_and_the_base_colour_is_their_mean(self):
         first = self.snapshot()
-        (source,) = first.textures
-        self.assertEqual(source[1], "Checker")
+        ((source, encoding),) = first.textures
+        self.assertEqual((source[1], encoding), ("Checker", "srgb"))
         np.testing.assert_allclose(first.materials["Tex"].base_color, (1.0, 0.0, 0.0), atol=1e-3)
         self.assertFalse(self.snapshot().textures, "pixels sent again")
 
@@ -223,6 +343,20 @@ class CaptureTests(unittest.TestCase):
         snapshot = self.snapshot()
         self.assertIsNone(snapshot.materials["Tex"].base_color_texture)
         self.assertTrue(any("no pixels" in w for w in snapshot.materials["Tex"].warnings))
+
+    def test_a_repainted_image_is_sent_again(self):
+        self.snapshot()
+        img = bpy.data.images["Checker"]
+        img.pixels.foreach_set(np.tile(np.array(BLUE, dtype=np.float32), 8 * 4))
+        self.capture.invalidate_images({"Checker"})
+        again = self.snapshot(full=False)
+        self.assertFalse(again.textures, "only materials that changed carry textures")
+        again = self.capture.capture(
+            bpy.context.evaluated_depsgraph_get(), (), False, materials.material_descriptions(bpy.data.materials)
+        )
+        (pixels,) = again.textures.values()
+        np.testing.assert_allclose(again.materials["Tex"].base_color, (0.0, 0.0, 1.0), atol=1e-3)
+        self.assertEqual(np.frombuffer(pixels.data, dtype=np.uint8)[2], 255)
 
 
 class MirrorTests(unittest.TestCase):
@@ -273,6 +407,70 @@ class MirrorTests(unittest.TestCase):
             materials.material_description(self.material), device.support
         )
         self.assertIn("cannot draw image textures", warnings[0])
+
+    def test_every_textured_input_gets_a_sampler_and_normal_maps_get_tangents(self):
+        separate = node(self.material, "ShaderNodeSeparateColor")
+        link(self.material, image_node(self.material).outputs["Color"], separate.inputs["Color"])
+        link(self.material, separate.outputs["Green"], shader(self.material).inputs["Roughness"])
+        link(self.material, image_node(self.material).outputs["Alpha"], shader(self.material).inputs["Alpha"])
+        normal_map = node(self.material, "ShaderNodeNormalMap")
+        link(self.material, image_node(self.material).outputs["Color"], normal_map.inputs["Color"])
+        link(self.material, normal_map.outputs["Normal"], shader(self.material).inputs["Normal"])
+        device = TextureDevice()
+        self.apply(device)
+        (material,) = device.of_kind("Material")
+        types = device.objects[material]["types"]
+        for name in ("baseColor", "roughness", "opacity", "normal"):
+            self.assertEqual(types[name], anari.SAMPLER, name)
+        self.assertEqual(device.objects[material]["parameters"]["alphaMode"], "blend")
+        arrays = [device.objects[h]["parameters"]["type"] for h in device.of_kind("Array2D")]
+        self.assertEqual(sorted(arrays), sorted([anari.UFIXED8_RGBA_SRGB, anari.UFIXED8_VEC4]))
+        roughness = device.objects[device.objects[material]["parameters"]["roughness"]]["parameters"]
+        self.assertIn("outTransform", roughness)
+        (geometry,) = device.of_kind("Geometry")
+        self.assertIn("vertex.tangent", device.objects[geometry]["parameters"])
+
+    def test_removing_a_normal_map_unsets_it(self):
+        normal_map = node(self.material, "ShaderNodeNormalMap")
+        link(self.material, image_node(self.material).outputs["Color"], normal_map.inputs["Color"])
+        link(self.material, normal_map.outputs["Normal"], shader(self.material).inputs["Normal"])
+        device = TextureDevice()
+        mirror = self.apply(device)
+        for link_ in list(shader(self.material).inputs["Normal"].links):
+            self.material.node_tree.links.remove(link_)
+        mirror.update_materials({"Tex": materials.material_description(self.material)})
+        (material,) = device.of_kind("Material")
+        self.assertNotIn("normal", device.objects[material]["parameters"])
+
+    def test_new_pixels_replace_the_image_in_its_sampler(self):
+        device = TextureDevice()
+        capture = sync.SceneCapture()
+        plane("P", self.material)
+        bpy.context.view_layer.update()
+        mirror = sync.SceneMirror(device)
+        mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        (sampler,) = device.of_kind("Sampler")
+        before = device.objects[sampler]["parameters"]["image"]
+        capture.invalidate_images({"Checker"})
+        mirror.apply(capture.capture(
+            bpy.context.evaluated_depsgraph_get(), (), False, materials.material_descriptions(bpy.data.materials)
+        ))
+        after = device.objects[sampler]["parameters"]["image"]
+        self.assertNotEqual(before, after)
+        self.assertTrue(device.objects[before].get("released"))
+
+
+class TangentTests(unittest.TestCase):
+    def test_tangents_follow_u_and_are_perpendicular_to_the_normal(self):
+        positions = np.array([[0, 0, 0], [2, 0, 0], [0, 1, 0]], dtype=np.float32)
+        normals = np.array([[0, 0, 1]] * 3, dtype=np.float32)
+        indices = np.array([[0, 1, 2]], dtype=np.uint32)
+        uvs = np.array([[0, 0], [1, 0], [0, 1]], dtype=np.float32)
+        tangents = sync.part_tangents_from(positions, normals, indices, uvs)
+        np.testing.assert_allclose(tangents[:, :3], [[1, 0, 0]] * 3, atol=1e-6)
+        np.testing.assert_allclose(tangents[:, 3], [1, 1, 1])
+        mirrored = sync.part_tangents_from(positions, normals, indices, uvs * [1, -1])
+        np.testing.assert_allclose(mirrored[:, 3], [-1, -1, -1])
 
 
 if __name__ == "__main__":

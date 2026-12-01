@@ -205,12 +205,14 @@ def mesh_parts(evaluated, materials):
             for key, description, selected_triangles in slot_groups(material, slots == slot, indices, colors):
                 if key not in materials:
                     materials[key] = description if description is not None else material_description(material)
-                texture = getattr(materials[key], "base_color_texture", None)
+                textures = getattr(materials[key], "textures", ())
                 uvs = None
-                if texture is not None:
-                    if texture.uv_map not in uv_maps:
-                        uv_maps[texture.uv_map] = corner_uvs(mesh, texture.uv_map)
-                    uvs = uv_maps[texture.uv_map]
+                if textures:
+                    uv_map = textures[0][1].uv_map  # one UV map per material (materials.py warns)
+                    if uv_map not in uv_maps:
+                        uv_maps[uv_map] = corner_uvs(mesh, uv_map)
+                    uvs = uv_maps[uv_map]
+                normal_mapped = uvs is not None and any(name == "normal" for name, _texture in textures)
                 for flat_faces in (False, True):
                     selected = indices[selected_triangles & (flat == flat_faces)]
                     if not len(selected):
@@ -224,6 +226,8 @@ def mesh_parts(evaluated, materials):
                     )
                     if uvs is not None:
                         part += (np.ascontiguousarray(uvs[used]),)
+                    if normal_mapped:
+                        part += (part_tangents_from(part[0], part[1], part[2], part[4]),)
                     parts.append(part)
         return parts
     finally:
@@ -263,6 +267,44 @@ def part_uvs(part):
     return part[4] if len(part) > 4 else None
 
 
+def part_tangents(part):
+    """A part's per-vertex tangents (x, y, z, handedness), or None: only normal-mapped parts."""
+    return part[5] if len(part) > 5 else None
+
+
+def part_tangents_from(positions, normals, indices, uvs):
+    """Per-vertex tangents for a normal map: each triangle's UV-space u direction, summed over the
+    triangles of each vertex, made perpendicular to the vertex normal (the triangle normals'
+    sum on flat parts), with w the handedness of its v direction, as glTF and ANARI read them.
+    Works on any polygon, unlike Blender's calc_tangents (triangles and quads only)."""
+    p = positions[indices]  # (triangles, 3 corners, 3)
+    t = uvs[indices]
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    d1, d2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+    det = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
+    r = np.where(np.abs(det) > 1e-12, 1.0 / np.where(det == 0, 1.0, det), 0.0)[:, None]
+    tangent = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) * r
+    bitangent = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) * r
+    count = len(positions)
+    tangents = np.zeros((count, 3), dtype=np.float64)
+    bitangents = np.zeros((count, 3), dtype=np.float64)
+    face_normals = np.cross(e1, e2)
+    sums = np.zeros((count, 3), dtype=np.float64)
+    for corner in range(3):
+        np.add.at(tangents, indices[:, corner], tangent)
+        np.add.at(bitangents, indices[:, corner], bitangent)
+        np.add.at(sums, indices[:, corner], face_normals)
+    n = normals.astype(np.float64) if normals is not None else sums
+    n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    tangents -= n * np.sum(n * tangents, axis=1, keepdims=True)
+    length = np.linalg.norm(tangents, axis=1, keepdims=True)
+    # A vertex with no UV extent (degenerate UVs) gets any direction perpendicular to its normal.
+    fallback = np.cross(n, np.where(np.abs(n[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]]))
+    tangents = np.where(length > 1e-12, tangents / np.maximum(length, 1e-12), fallback)
+    handedness = np.where(np.sum(np.cross(n, tangents) * bitangents, axis=1) < 0.0, -1.0, 1.0)
+    return np.ascontiguousarray(np.concatenate([tangents, handedness[:, None]], axis=1), dtype=np.float32)
+
+
 def streams(obj):
     """Whether the object's QAROS setting (Object > QAROS > Stream) leaves it in the stream."""
     if obj is None:
@@ -288,7 +330,7 @@ def same_mesh_parts(previous, current):
 
     return len(previous) == len(current) and all(
         old[3] == new[3] and all(same(left, right) for left, right in zip(old[:3], new[:3]))
-        and same(part_uvs(old), part_uvs(new))
+        and same(part_uvs(old), part_uvs(new)) and same(part_tangents(old), part_tangents(new))
         for old, new in zip(previous, current)
     )
 
@@ -570,30 +612,47 @@ class SceneCapture:
         self.diagnostics.update(self.materials, used_keys, self.material_support)
         return snapshot
 
+    def invalidate_images(self, names):
+        """Images Blender changed (painted, reloaded): their pixels are read and sent again with the
+        next capture that carries the materials using them."""
+        for identity in [identity for identity in self.texture_pixels if identity[0][1] in names]:
+            del self.texture_pixels[identity]
+            self.sent_textures.discard(identity)
+
     def capture_textures(self, snapshot):
-        """Reads the pixels of every image the snapshot's materials draw, once per image, and puts
-        those the worker has not had into the snapshot. Each such material's base colour becomes
-        its image's mean colour; an image without pixels (a missing file) leaves the material
-        untextured, with a warning."""
+        """Reads the pixels of every image the snapshot's materials draw, once per image and
+        encoding, and puts those the worker has not had into the snapshot (keyed (source,
+        encoding)). Each textured input's constant becomes what the image gives on average, the
+        fallback of a backend without samplers; an image without pixels (a missing file) leaves the
+        input untextured, with a warning."""
         for key, description in list(snapshot.materials.items()):
-            texture = getattr(description, "base_color_texture", None)
-            if texture is None:
-                continue
-            source = texture.source
-            if source not in self.texture_pixels:
-                image = bpy_images().get(source[1])
-                self.texture_pixels[source] = textures.texture_pixels(image) if image is not None else None
-            pixels = self.texture_pixels[source]
-            if pixels is None:
+            kept, changes, warnings = [], {}, []
+            for name, texture in getattr(description, "textures", ()):
+                identity = (texture.source, texture.encoding)
+                if identity not in self.texture_pixels:
+                    image = bpy_images().get(texture.source[1])
+                    self.texture_pixels[identity] = (
+                        textures.texture_pixels(image, encoding=texture.encoding) if image is not None else None
+                    )
+                pixels = self.texture_pixels[identity]
+                if pixels is None:
+                    warnings.append(f"Image '{texture.source[1]}' has no pixels; using the constant value.")
+                    continue
+                kept.append((name, texture))
+                average = texture.apply(pixels.mean)
+                if name == "base_color":
+                    changes["base_color"] = tuple(max(0.0, v) for v in average[:3])
+                elif name == "emission":
+                    changes["emission_color"] = tuple(max(0.0, v) for v in average[:3])
+                elif name in ("metallic", "roughness", "opacity"):
+                    changes[name] = min(1.0, max(0.0, average[0]))
+                if identity not in self.sent_textures:
+                    snapshot.textures[identity] = pixels
+                    self.sent_textures.add(identity)
+            if changes or warnings or len(kept) != len(getattr(description, "textures", ())):
                 snapshot.materials[key] = dataclasses.replace(
-                    description, base_color_texture=None,
-                    warnings=description.warnings + (f"Image '{source[1]}' has no pixels; using viewport colour.",),
+                    description, textures=tuple(kept), warnings=description.warnings + tuple(warnings), **changes
                 )
-                continue
-            snapshot.materials[key] = dataclasses.replace(description, base_color=pixels.mean)
-            if source not in self.sent_textures:
-                snapshot.textures[source] = pixels
-                self.sent_textures.add(source)
 
     def capture_studio(self):
         """The viewport's studio HDRI (Material Preview, or Rendered without the World), or None.
@@ -730,6 +789,8 @@ class SceneMirror:
         self.materials = {}  # material key -> material
         self.images = {}  # image source -> device-owned UFIXED8_RGBA_SRGB 2D array of its texels
         self.samplers = {}  # TextureReference -> image2D sampler, shared by every material using it
+        self.material_parameters = {}  # material key -> names of the parameters last written
+        self.repainted = False  # an image's pixels changed: the world needs a commit
         self.material_models = {}  # material key -> selected cached support
         self.surface_materials = {}  # surface -> material key, for rebinding shared materials
         self.material_descriptions = {}  # material key -> latest plain description
@@ -785,21 +846,31 @@ class SceneMirror:
             self.device.set(handle, name, data_type, value)
         self.device.commit(handle)
 
-    def add_images(self, pixels_by_source):
-        """A device array per image the worker has not had; the pixels are not kept."""
-        for source, pixels in pixels_by_source.items():
-            if source in self.images or pixels is None:
+    def add_images(self, pixels_by_identity):
+        """A device array per image and encoding ((source, encoding) -> TexturePixels); the pixels
+        are not kept. New pixels for an image the worker has (a repaint) replace its array in
+        every sampler drawing it."""
+        for identity, pixels in pixels_by_identity.items():
+            if pixels is None:
                 continue
-            self.images[source] = self.device.array2d(
-                anari.UFIXED8_RGBA_SRGB, pixels.width, pixels.height, pixels.data, 4
-            )
+            array = self.device.array2d(pixels.anari_type, pixels.width, pixels.height, pixels.data, 4)
+            previous = self.images.get(identity)
+            self.images[identity] = array
+            if previous is None:
+                continue
+            for texture, handle in self.samplers.items():
+                if (texture.source, texture.encoding) == identity:
+                    self.device.set(handle, "image", anari.ARRAY2D, array)
+                    self.device.commit(handle)
+            self.device.release(previous)
+            self.repainted = True
 
     def sampler(self, texture):
         """The image2D sampler drawing `texture` through the mesh's UVs (vertex.attribute0), or
         None while its image has no pixels here."""
         if texture in self.samplers:
             return self.samplers[texture]
-        image = self.images.get(texture.source)
+        image = self.images.get((texture.source, texture.encoding))
         if image is None:
             return None
         device = self.device
@@ -809,19 +880,35 @@ class SceneMirror:
         device.set(handle, "filter", anari.STRING, texture.interpolation)
         device.set(handle, "wrapMode1", anari.STRING, texture.extension)
         device.set(handle, "wrapMode2", anari.STRING, texture.extension)
+        if texture.in_transform is not None:
+            device.set(handle, "inTransform", anari.FLOAT32_MAT4, texture.in_transform)
+        if texture.out_transform is not None:
+            device.set(handle, "outTransform", anari.FLOAT32_MAT4, texture.out_transform)
+        if texture.out_offset is not None:
+            device.set(handle, "outOffset", anari.FLOAT32_VEC4, texture.out_offset)
         device.commit(handle)
         self.samplers[texture] = handle
         return handle
 
     def resolve_textures(self, parameters, description):
-        """`parameters` with each TextureReference replaced by its sampler, or by the description's
-        constant colour (the image's mean) when the image has no pixels here."""
+        """`parameters` with each TextureReference replaced by its sampler, or by the input's
+        constant (what the image gives on average) when the image has no pixels here; a normal
+        map without pixels is left out."""
+        constants = {
+            "baseColor": (anari.FLOAT32_VEC3, description.base_color),
+            "color": (anari.FLOAT32_VEC3, description.base_color),
+            "metallic": (anari.FLOAT32, description.metallic),
+            "roughness": (anari.FLOAT32, description.roughness),
+            "opacity": (anari.FLOAT32, description.opacity),
+            "emissive": (anari.FLOAT32_VEC3, description.emissive),
+        }
         resolved = []
         for name, data_type, value in parameters:
             if data_type == anari.SAMPLER:
                 handle = self.sampler(value)
                 if handle is None:
-                    resolved.append((name, anari.FLOAT32_VEC3, description.base_color))
+                    if name in constants:
+                        resolved.append((name, *constants[name]))
                     continue
                 value = handle
             resolved.append((name, data_type, value))
@@ -831,9 +918,15 @@ class SceneMirror:
         support, parameters, _warnings = material_export(description, self.material_support)
         parameters = self.resolve_textures(parameters, description)
         previous = self.materials.get(key)
+        names = {name for name, _type, _value in parameters}
         if previous is not None and self.material_models[key].subtype == support.subtype:
+            # A parameter no longer sent (a removed normal map) would keep its old sampler.
+            for stale in self.material_parameters.get(key, set()) - names:
+                self.device.unset(previous, stale)
             self.write_material(previous, parameters)
+            self.material_parameters[key] = names
             return
+        self.material_parameters[key] = names
         replacement = self.device.new("Material", support.subtype)
         try:
             self.write_material(replacement, parameters)
@@ -882,6 +975,9 @@ class SceneMirror:
                 arrays.append(("vertex.normal", anari.FLOAT32_VEC3, normals, 12))
             if uvs is not None:  # read by the image's sampler (inAttribute attribute0)
                 arrays.append(("vertex.attribute0", anari.FLOAT32_VEC2, uvs, 8))
+            tangents = part_tangents(part)
+            if tangents is not None:  # read by a normal map
+                arrays.append(("vertex.tangent", anari.FLOAT32_VEC4, tangents, 16))
             for name, data_type, data, item_bytes in arrays:
                 array = device.array(data_type, len(data), data, item_bytes)
                 device.set(geometry, name, anari.ARRAY1D, array)
@@ -982,15 +1078,21 @@ class SceneMirror:
             self.chunks.remove(chunk)
             return
         material, smooth, _textured = chunk.key
-        positions, normals, indices, uvs = [], [], [], []
+        positions, normals, indices, uvs, tangents = [], [], [], [], []
         offset = 0
         for name, index in chunk.members:
             part = self.parts[name][index]
             part_positions, part_normals, part_indices, _key = part[:4]
-            if part_uvs(part) is not None:  # one material: every member has UVs or none has
-                uvs.append(part_uvs(part))
             matrix = np.array(self.batched[name][1], dtype=np.float32).reshape(4, 4).T
             rotation = matrix[:3, :3]
+            if part_uvs(part) is not None:  # one material: every member has UVs or none has
+                uvs.append(part_uvs(part))
+            if part_tangents(part) is not None:
+                # Tangents follow the surface like positions; a mirroring transform flips handedness.
+                turned = part_tangents(part)[:, :3] @ rotation.T
+                turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
+                sign = -1.0 if np.linalg.det(rotation) < 0 else 1.0
+                tangents.append(np.concatenate([turned, part_tangents(part)[:, 3:] * sign], axis=1))
             positions.append(part_positions @ rotation.T + matrix[:3, 3])
             if smooth:
                 baked = part_normals @ np.linalg.inv(rotation)
@@ -1006,6 +1108,8 @@ class SceneMirror:
         )
         if len(uvs) == len(chunk.members):
             merged += (np.ascontiguousarray(np.concatenate(uvs), dtype=np.float32),)
+            if len(tangents) == len(chunk.members):
+                merged += (np.ascontiguousarray(np.concatenate(tangents), dtype=np.float32),)
         chunk.entry = self.build_group([merged])
         chunk.instance = self.device.new("Instance", "transform")
         self.device.set(chunk.instance, "group", anari.GROUP, chunk.entry[0])
@@ -1053,7 +1157,8 @@ class SceneMirror:
             if not snapshot.full:
                 self.dynamic[name] = now
         self.captured = snapshot.instances
-        changed = bool(snapshot.full or snapshot.meshes or snapshot.materials)
+        changed = bool(snapshot.full or snapshot.meshes or snapshot.materials or self.repainted)
+        self.repainted = False
         changed |= self.place(snapshot.instances, now)
         environment = snapshot.environment if self.environment_support else None
         # The studio light stands in for lamps only when nothing else lights the scene.
@@ -1286,6 +1391,7 @@ class SceneMirror:
         self.material_models.clear()
         self.surface_materials.clear()
         self.material_descriptions.clear()
+        self.material_parameters.clear()
         device.release(self.world)
         device.release(self.renderer)
 

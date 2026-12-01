@@ -431,6 +431,10 @@ class Switch:
         self.warmup = warmup
 
 
+# A painted image is sent again at most this often (seconds): each send reads all its pixels.
+REPAINT_SECONDS = 0.3
+
+
 class Streamer:
     """The one stream of this Blender process. An ANARI library is loaded once per Renderer and
     kept: qaros keeps the QAR runtime loaded for the life of the process, and it chooses its backend
@@ -456,6 +460,9 @@ class Streamer:
         self.frame = None
         self.joining = None
         self.scene_name = None
+        self.repainted_images = set()  # images changed since the last flush_repaints
+        # One bound method: bpy.app.timers tells a registered timer by the callable's identity.
+        self.flush_repaints_timer = self.flush_repaints
         self.error = None
         self.switching = None  # the Switch waiting for the new back end; the old one keeps streaming
         self.switch_error = None  # why the last Renderer switch fell back (the old one still streams)
@@ -884,6 +891,8 @@ class Streamer:
             elif isinstance(datablock, (bpy.types.Mesh, bpy.types.Curve, bpy.types.MetaBall)):
                 data = datablock.original
                 dirty.update(obj.name for obj in bpy.data.objects if obj.data == data)
+            elif isinstance(datablock, bpy.types.Image):
+                self.note_repaint(datablock.original.name)
         if scene.name != self.scene_name:
             self.apply_targets(scene_targets(scene))
         full = scene.name != self.scene_name or self.worker.take_failure()
@@ -891,6 +900,24 @@ class Streamer:
         descriptions = material_descriptions(bpy.data.materials) if materials else None
         self.worker.submit(self.capture.capture(depsgraph, dirty, full, descriptions))
         self.follow_selection()
+
+    def note_repaint(self, name):
+        """An image changed (painting, a reload): its pixels are sent again, at most every
+        REPAINT_SECONDS, so a brush stroke does not read a large image per dab."""
+        if not self.running:
+            return
+        self.repainted_images.add(name)
+        if not bpy.app.timers.is_registered(self.flush_repaints_timer):
+            bpy.app.timers.register(self.flush_repaints_timer, first_interval=REPAINT_SECONDS)
+
+    def flush_repaints(self):
+        names, self.repainted_images = self.repainted_images, set()
+        if not self.running or not names:
+            return None
+        self.capture.invalidate_images(names)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        self.worker.submit(self.capture.capture(depsgraph, (), False, material_descriptions(bpy.data.materials)))
+        return None
 
     def follow_selection(self):
         """Outlines Blender's selection in the stream, as Blender's viewport outlines it: the
