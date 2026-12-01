@@ -8,6 +8,14 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Fixed
+
+- A two-hand zoom of the view keeps one speed: every 30 cm the hands move apart scales the scene by
+  2.7x, at any zoom. It used to start slow and then run away (zooming out) or stall (zooming in),
+  and its speed depended on the current zoom. A one-hand pan follows the hand at any zoom and turn,
+  and an Object selection drag, scale or turn moves the object by the hands' travel. Needs a QAROS
+  that keeps a reported gesture's deltas under the view it began with.
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed

@@ -302,16 +302,16 @@ class Twist:
 
     object_name: str
     start: Matrix  # the object's world matrix when the gesture began
-    app_orientation: tuple  # the app orientation then: turns arrive in app volume space
+    app_scale: float  # the app scale then: a spread arrives in content units, scaled by it
     moved: bool = False
 
 
-def twisted(kind, start, translation, rotation, app_orientation):
+def twisted(kind, start, translation, rotation, app_scale):
     """The world matrix a two-hand gesture gives an object that started at `start`: scaled or turned
     about its own origin, the turn about the world's axes."""
     if kind == gestures.TWO_HAND_SCALE:
-        return start @ Matrix.Scale(gestures.scale_factor(translation), 4)
-    x, y, z, w = gestures.object_rotation(rotation, app_orientation)
+        return start @ Matrix.Scale(gestures.scale_factor(translation, app_scale), 4)
+    x, y, z, w = gestures.object_rotation(rotation)
     origin = Matrix.Translation(start.translation)
     return origin @ Quaternion((w, x, y, z)).to_matrix().to_4x4() @ origin.inverted() @ start
 
@@ -510,7 +510,7 @@ class Controls:
                     log(f"drag by {peer[:8]} grabbed {grabbed or 'nothing'}, not {obj.name}: nothing moves")
             return False
         if phase == pointing.UPDATED:
-            moved = self.pointing.drag_moved(peer, key, self.content_delta(event["translation"]))
+            moved = self.pointing.drag_moved(peer, key, event["translation"])
             if moved is not None:
                 self.move(*moved)
             return False
@@ -533,13 +533,13 @@ class Controls:
             obj = bpy.data.objects.get(self.pointing.selection or "")
             if obj is None:
                 return False
-            orientation = (0.0, 0.0, 0.0, 1.0)
+            app_scale = 1.0
             if self.gestures is not None:
                 try:
-                    orientation, _scale = self.gestures.app_transform()
+                    _orientation, app_scale = self.gestures.app_transform()
                 except QarError as error:
                     log(f"app transform not read: {error}")
-            self.twists[key] = Twist(obj.name, obj.matrix_world.copy(), orientation)
+            self.twists[key] = Twist(obj.name, obj.matrix_world.copy(), app_scale)
             return False
         twist = self.twists.get(key)
         if twist is None:
@@ -550,7 +550,7 @@ class Controls:
             return False
         if phase == pointing.UPDATED:
             obj.matrix_world = twisted(
-                event["kind"], twist.start, event["translation"], event.get("rotation", (0.0, 0.0, 0.0, 1.0)), twist.app_orientation
+                event["kind"], twist.start, event["translation"], event.get("rotation", (0.0, 0.0, 0.0, 1.0)), twist.app_scale
             )
             twist.moved = True
             return False
@@ -561,15 +561,6 @@ class Controls:
                 return False
             return twist.moved
         return False
-
-    def content_delta(self, translation):
-        """A drag's accumulated translation (app volume space) in content space."""
-        try:
-            orientation, scale = self.gestures.app_transform()
-        except QarError as error:
-            log(f"app transform not read: {error}")
-            return None
-        return pointing.volume_to_content_delta(translation, orientation, scale)
 
     def recent_hover(self, peer, hand, start):
         with self.hovers_lock:

@@ -44,15 +44,15 @@ class ConversionTests(unittest.TestCase):
 
 
 class VolumeDeltaTests(unittest.TestCase):
-    def test_an_unrotated_app_divides_by_its_scale(self):
-        delta = pointing.volume_to_content_delta((0.25, 0.0, -0.5), (0.0, 0.0, 0.0, 1.0), 0.25)
-        self.assertTrue(close(delta, (1.0, 0.0, -2.0)))
+    def test_an_unrotated_app_multiplies_by_its_scale(self):
+        delta = pointing.content_to_volume_delta((1.0, 0.0, -2.0), (0.0, 0.0, 0.0, 1.0), 0.25)
+        self.assertTrue(close(delta, (0.25, 0.0, -0.5)))
 
-    def test_a_turned_app_turns_the_delta_back(self):
+    def test_a_turned_app_turns_the_delta(self):
         half = math.sqrt(0.5)
         quarter_turn_about_y = (0.0, half, 0.0, half)  # content +X shows as volume -Z
-        delta = pointing.volume_to_content_delta((0.0, 0.0, -1.0), quarter_turn_about_y, 1.0)
-        self.assertTrue(close(delta, (1.0, 0.0, 0.0)), delta)
+        delta = pointing.content_to_volume_delta((1.0, 0.0, 0.0), quarter_turn_about_y, 1.0)
+        self.assertTrue(close(delta, (0.0, 0.0, -1.0)), delta)
 
 
 class HoverFallbackTests(unittest.TestCase):

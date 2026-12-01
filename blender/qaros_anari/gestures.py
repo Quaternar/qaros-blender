@@ -21,13 +21,17 @@ grab the selection, it does nothing (and the add-on logs it).
 The view is the app transform (app pose and scale): the device renders each user's eyes in app
 content space, so changing it moves the camera over the scene and never touches a Blender object.
 
-Deltas are QAROS's accumulated ones since the gesture started, in app volume space, with the rules
-at precision 1 and constant sensitivity: hand metres. A two-hand spread is a vector whose length is
-the change of the distance between the hands and whose components share its sign."""
+Deltas are QAROS's accumulated ones since the gesture started, with the rules at precision 1 and
+constant sensitivity, in app content space under the app transform the gesture started with: a
+drag is rotated by the inverse app orientation and divided by the app scale, a spread only divided
+by it, a turn conjugated by the app orientation. The add-on takes them back to hand metres in app
+volume space through that same starting transform, so moving the view during the gesture never
+changes how far the hands reach. A two-hand spread is a vector whose length is the change of the
+distance between the hands and whose components share its sign."""
 import math
 from dataclasses import dataclass
 
-from .pointing import CANCELED, ENDED, ONE_HAND, STARTED, UPDATED, rotate
+from .pointing import CANCELED, ENDED, ONE_HAND, STARTED, UPDATED, content_to_volume_delta, rotate
 
 # QarGestureKind values of the two-hand gestures (qar_streaming_c types.h).
 TWO_HAND_SCALE, TWO_HAND_ROTATE = 3, 4
@@ -74,8 +78,10 @@ def spread(translation):
     return length if sum(translation) >= 0.0 else -length
 
 
-def scale_factor(translation):
-    return math.exp(spread(translation) / SCALE_DISTANCE)
+def scale_factor(translation, app_scale):
+    """The factor a two-hand spread (content units under `app_scale`) scales by: by e for every
+    SCALE_DISTANCE the hands move apart, whatever the app scale."""
+    return math.exp(spread(translation) * app_scale / SCALE_DISTANCE)
 
 
 def quat_mul(a, b):
@@ -113,15 +119,17 @@ def view_after(kind, start, translation, rotation):
     with the hand, a spread scales and a turn turns it about the volume's centre (app volume
     space's origin), so the scene does not slide away under the hands."""
     if kind == ONE_HAND:
-        position = tuple(p + t for p, t in zip(start.position, translation))
+        moved = content_to_volume_delta(translation, start.orientation, start.scale)
+        position = tuple(p + t for p, t in zip(start.position, moved))
         return AppTransform(position, start.orientation, start.scale)
     if kind == TWO_HAND_SCALE:
-        factor = scale_factor(translation)
+        factor = scale_factor(translation, start.scale)
         scale = min(max(start.scale * factor, MIN_APP_SCALE), MAX_APP_SCALE)
         ratio = scale / start.scale
         return AppTransform(tuple(p * ratio for p in start.position), start.orientation, scale)
     if kind == TWO_HAND_ROTATE:
-        turn = normalized(rotation)
+        # The turn in app volume space: content space's turn conjugated back by the app orientation.
+        turn = normalized(quat_mul(start.orientation, quat_mul(normalized(rotation), quat_conj(start.orientation))))
         orientation = normalized(quat_mul(turn, start.orientation))
         return AppTransform(rotate(turn, start.position), orientation, start.scale)
     return start
@@ -134,11 +142,9 @@ def content_rotation_to_blender(q):
     return (x, -z, y, w)
 
 
-def object_rotation(rotation, app_orientation):
-    """A two-hand turn (app volume space) as the rotation of a Blender object in Blender's world:
-    undone through the app orientation into content space, then into Blender's axes."""
-    content = quat_mul(quat_conj(app_orientation), quat_mul(normalized(rotation), app_orientation))
-    return normalized(content_rotation_to_blender(content))
+def object_rotation(rotation):
+    """A two-hand turn (content space) as the rotation of a Blender object in Blender's world."""
+    return normalized(content_rotation_to_blender(normalized(rotation)))
 
 
 @dataclass

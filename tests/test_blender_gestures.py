@@ -79,21 +79,26 @@ class SpreadTests(unittest.TestCase):
     def test_hands_apart_grow_and_together_shrink(self):
         self.assertAlmostEqual(gestures.spread((0.06, 0.0, 0.08)), 0.1)
         self.assertAlmostEqual(gestures.spread((-0.06, 0.0, -0.08)), -0.1)
-        self.assertAlmostEqual(gestures.scale_factor((gestures.SCALE_DISTANCE, 0.0, 0.0)), math.e)
-        self.assertAlmostEqual(gestures.scale_factor((-gestures.SCALE_DISTANCE, 0.0, 0.0)), 1.0 / math.e)
-        self.assertEqual(gestures.scale_factor((0.0, 0.0, 0.0)), 1.0)
+        self.assertAlmostEqual(gestures.scale_factor((gestures.SCALE_DISTANCE, 0.0, 0.0), 1.0), math.e)
+        self.assertAlmostEqual(gestures.scale_factor((-gestures.SCALE_DISTANCE, 0.0, 0.0), 1.0), 1.0 / math.e)
+        self.assertEqual(gestures.scale_factor((0.0, 0.0, 0.0), 1.0), 1.0)
+
+    def test_a_spread_in_content_units_scales_by_the_hands_travel(self):
+        # At app scale 0.05 the hands' SCALE_DISTANCE arrives as 20 times as many content units.
+        self.assertAlmostEqual(gestures.scale_factor((gestures.SCALE_DISTANCE / 0.05, 0.0, 0.0), 0.05), math.e)
 
 
 class ViewTests(unittest.TestCase):
     START = gestures.AppTransform((0.2, 0.0, -0.4), (0.0, 0.0, 0.0, 1.0), 0.5)
 
     def test_a_drag_carries_the_content_with_the_hand(self):
-        after = gestures.view_after(pointing.ONE_HAND, self.START, (0.1, 0.2, 0.3), (0.0, 0.0, 0.0, 1.0))
+        # Content units at app scale 0.5: the hand moved half as far in the volume.
+        after = gestures.view_after(pointing.ONE_HAND, self.START, (0.2, 0.4, 0.6), (0.0, 0.0, 0.0, 1.0))
         self.assertTrue(close(after.position, (0.3, 0.2, -0.1)))
         self.assertEqual((after.orientation, after.scale), (self.START.orientation, 0.5))
 
     def test_a_spread_zooms_about_the_volume_centre(self):
-        after = gestures.view_after(gestures.TWO_HAND_SCALE, self.START, (gestures.SCALE_DISTANCE, 0.0, 0.0), None)
+        after = gestures.view_after(gestures.TWO_HAND_SCALE, self.START, (gestures.SCALE_DISTANCE / 0.5, 0.0, 0.0), None)
         self.assertAlmostEqual(after.scale, 0.5 * math.e)
         # The volume centre shows the same content point: content at -position/scale stays at 0.
         self.assertTrue(close(after.position, tuple(p * math.e for p in self.START.position)))
@@ -108,15 +113,26 @@ class ViewTests(unittest.TestCase):
         self.assertTrue(close(after.position, (-0.4, 0.0, -0.2)), after.position)
         self.assertEqual(after.scale, 0.5)
 
+    def test_a_turned_view_drags_along_the_volume_not_the_content(self):
+        turned = gestures.AppTransform((0.0, 0.0, 0.0), QUARTER_TURN_Y, 2.0)
+        # Content +X shows as volume -Z; one content unit at app scale 2 is 2 m of hand travel.
+        after = gestures.view_after(pointing.ONE_HAND, turned, (1.0, 0.0, 0.0), None)
+        self.assertTrue(close(after.position, (0.0, 0.0, -2.0)), after.position)
+
+    def test_a_turned_view_turns_about_the_volumes_axis(self):
+        turned = gestures.AppTransform((0.0, 0.0, 0.0), QUARTER_TURN_Y, 1.0)
+        quarter_turn_x = (HALF, 0.0, 0.0, HALF)
+        # Content X shows as volume -Z, so a turn about content X turns the view about volume -Z.
+        after = gestures.view_after(gestures.TWO_HAND_ROTATE, turned, (0.0, 0.0, 0.0), quarter_turn_x)
+        expected = gestures.normalized(gestures.quat_mul((0.0, 0.0, -HALF, HALF), QUARTER_TURN_Y))
+        self.assertTrue(close(after.orientation, expected), after.orientation)
+
 
 class ObjectRotationTests(unittest.TestCase):
     def test_a_turn_about_up_turns_about_blender_z(self):
         # Unturned app: volume Y up is content Y up is Blender Z up.
-        self.assertTrue(close(gestures.object_rotation(QUARTER_TURN_Y, (0.0, 0.0, 0.0, 1.0)), (0.0, 0.0, HALF, HALF)))
-
-    def test_a_turned_app_does_not_change_a_turn_about_up(self):
-        turned = gestures.object_rotation(QUARTER_TURN_Y, QUARTER_TURN_Y)
-        self.assertTrue(close(turned, (0.0, 0.0, HALF, HALF)), turned)
+        # Content Y up is Blender Z up.
+        self.assertTrue(close(gestures.object_rotation(QUARTER_TURN_Y), (0.0, 0.0, HALF, HALF)))
 
 
 def event(phase, gesture_id=7, kind=pointing.ONE_HAND, translation=(0.0, 0.0, 0.0), peer="a"):

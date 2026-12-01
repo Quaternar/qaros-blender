@@ -71,13 +71,10 @@ def rotate(q, v):
     )
 
 
-def volume_to_content_delta(delta, app_orientation, app_scale):
-    """A displacement in app volume space as one in content space: the app transform places content
-    in the volume rotated by `app_orientation` and scaled by `app_scale`; its inverse undoes both."""
-    x, y, z, w = app_orientation
-    unrotated = rotate((-x, -y, -z, w), delta)
-    scale = app_scale if app_scale > 1.0e-9 else 1.0
-    return tuple(c / scale for c in unrotated)
+def content_to_volume_delta(delta, app_orientation, app_scale):
+    """A displacement in content space as one in app volume space: the app transform places content
+    in the volume rotated by `app_orientation` and scaled by `app_scale`."""
+    return tuple(c * app_scale for c in rotate(app_orientation, delta))
 
 
 def click_ray(event, hover=None):
