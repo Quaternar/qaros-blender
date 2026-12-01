@@ -8,6 +8,17 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Added
+
+- Image textures stream: an Image Texture node on the Principled shader's Base Color (directly or
+  through reroutes) shows its image in QAROS, through the UV map a UV Map node names or the mesh's
+  active render UV map, with Closest interpolation and the Extend and Mirror extensions kept.
+  Works on VisGL, VisRTX and Helide in Material Preview and Rendered shading (Solid shows no
+  images). Images are averaged down to at most 4096 pixels a side and read once per stream: restart
+  streaming to see a repainted image. Images on other inputs, and nodes between the image and Base
+  Color (Mix, ramps, Mapping), are not followed yet. A backend without image support shows the
+  image's mean colour.
+
 ## [0.7.1] - 2026-12-01
 
 ### Fixed

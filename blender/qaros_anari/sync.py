@@ -8,13 +8,14 @@ Two halves, so Blender's UI thread never waits for the qaros scene lock (a targe
 whole render and readback): SceneCapture reads the depsgraph into a Snapshot of plain arrays on the
 UI thread, and SceneMirror applies snapshots to the device on a SyncWorker thread. A snapshot the
 worker has not started yet absorbs the next one, so a drag sends only the latest transforms."""
+import dataclasses
 import math
 import threading
 import time
 
 import numpy as np
 
-from . import anari
+from . import anari, textures
 from .materials import (
     COLOR_KEY_PREFIX,
     FALLBACK_MATERIAL,
@@ -32,6 +33,13 @@ Z_UP_TO_Y_UP = np.array(
     [[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], dtype=np.float32
 )
 GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
+
+
+def bpy_images():
+    """bpy.data.images; imported here so the worker half of this module never needs bpy."""
+    import bpy
+
+    return bpy.data.images
 
 
 def column_major(matrix):
@@ -73,19 +81,42 @@ def mesh_arrays(mesh):
     return positions, normals.reshape(-1, 3), indices.reshape(-1, 3), slots, corner_vertices, flat
 
 
-def weld_corners(corners, corner_vertices, normals=None):
-    """One output vertex per (Blender vertex, normal) among `corners`, the triangle corner indices
-    of one part, or per Blender vertex alone when `normals` is None (flat faces, sent without
-    normals). A rasterizing backend shades every vertex it is given; per-corner vertices made
-    VisGL's frames about 2.8 times slower for the same triangles. Returns the corners kept and the
-    triangles re-indexed into them."""
+def corner_uvs(mesh, name=""):
+    """The UV map `name` of `mesh` per corner ("" or missing: the active render map, which Blender's
+    Image Texture reads by default), as float32 (corners, 2), or None without UV maps."""
+    layers = mesh.uv_layers
+    layer = layers.get(name) if name else None
+    if layer is None:
+        layer = next((uv for uv in layers if uv.active_render), None) or layers.active
+    if layer is None:
+        return None
+    uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    layer.uv.foreach_get("vector", uvs)
+    return uvs.reshape(-1, 2)
+
+
+def weld_corners(corners, corner_vertices, normals=None, uvs=None):
+    """One output vertex per (Blender vertex, normal, UV) among `corners`, the triangle corner
+    indices of one part; the normal is left out when `normals` is None (flat faces, sent without
+    normals) and the UV when `uvs` is None. A rasterizing backend shades every vertex it is given;
+    per-corner vertices made VisGL's frames about 2.8 times slower for the same triangles. A UV
+    seam keeps its two vertices apart. Returns the corners kept and the triangles re-indexed into
+    them."""
     corners = corners.ravel()
-    if normals is None:
+    if normals is None and uvs is None:
         keys = corner_vertices[corners]
     else:
-        keys = np.empty(len(corners), dtype=[("vertex", np.int32), ("normal", np.float32, 3)])
+        fields = [("vertex", np.int32)]
+        if normals is not None:
+            fields.append(("normal", np.float32, 3))
+        if uvs is not None:
+            fields.append(("uv", np.float32, 2))
+        keys = np.empty(len(corners), dtype=fields)
         keys["vertex"] = corner_vertices[corners]
-        keys["normal"] = normals[corners]
+        if normals is not None:
+            keys["normal"] = normals[corners]
+        if uvs is not None:
+            keys["uv"] = uvs[corners]
     _, first, remapped = np.unique(keys, return_index=True, return_inverse=True)
     return corners[first], remapped.reshape(-1, 3).astype(np.uint32)
 
@@ -158,7 +189,8 @@ def mesh_parts(evaluated, materials):
     bpy. Flat-shaded faces form their own part with normals None: every backend then shades with the
     geometric normal, and their corners can share vertices (3.5 times faster on VisGL than one
     vertex per corner). None when it has no faces. Adds a plain description of every material it
-    uses to `materials`."""
+    uses to `materials`. A part whose material draws an image carries a fifth item, its UVs
+    (float32 (vertices, 2), ANARI's vertex.attribute0); part_uvs reads it."""
     mesh = evaluated.to_mesh()
     try:
         if mesh is None or not mesh.polygons:
@@ -166,23 +198,33 @@ def mesh_parts(evaluated, materials):
         positions, normals, indices, slots, corner_vertices, flat = mesh_arrays(mesh)
         material_slots = evaluated.material_slots
         colors = corner_colors(mesh, corner_vertices)
+        uv_maps = {}  # UV map name -> per-corner UVs, read once per mesh
         parts = []
         for slot in np.unique(slots):
             material = material_slots[int(slot)].material if slot < len(material_slots) else None
             for key, description, selected_triangles in slot_groups(material, slots == slot, indices, colors):
                 if key not in materials:
                     materials[key] = description if description is not None else material_description(material)
+                texture = getattr(materials[key], "base_color_texture", None)
+                uvs = None
+                if texture is not None:
+                    if texture.uv_map not in uv_maps:
+                        uv_maps[texture.uv_map] = corner_uvs(mesh, texture.uv_map)
+                    uvs = uv_maps[texture.uv_map]
                 for flat_faces in (False, True):
                     selected = indices[selected_triangles & (flat == flat_faces)]
                     if not len(selected):
                         continue
-                    used, remapped = weld_corners(selected, corner_vertices, None if flat_faces else normals)
-                    parts.append((
+                    used, remapped = weld_corners(selected, corner_vertices, None if flat_faces else normals, uvs)
+                    part = (
                         np.ascontiguousarray(positions[used]),
                         None if flat_faces else np.ascontiguousarray(normals[used]),
                         np.ascontiguousarray(remapped),
                         key,
-                    ))
+                    )
+                    if uvs is not None:
+                        part += (np.ascontiguousarray(uvs[used]),)
+                    parts.append(part)
         return parts
     finally:
         evaluated.to_mesh_clear()
@@ -216,6 +258,11 @@ def is_wire(part):
     return part[2].ndim == 2 and part[2].shape[1] == 2
 
 
+def part_uvs(part):
+    """A part's per-vertex UVs, or None: only parts whose material draws an image carry them."""
+    return part[4] if len(part) > 4 else None
+
+
 def streams(obj):
     """Whether the object's QAROS setting (Object > QAROS > Stream) leaves it in the stream."""
     if obj is None:
@@ -241,6 +288,7 @@ def same_mesh_parts(previous, current):
 
     return len(previous) == len(current) and all(
         old[3] == new[3] and all(same(left, right) for left, right in zip(old[:3], new[:3]))
+        and same(part_uvs(old), part_uvs(new))
         for old, new in zip(previous, current)
     )
 
@@ -329,13 +377,15 @@ class Snapshot:
     """What one sync changes, in plain data: `meshes` object name -> parts (None: no faces) for
     every object rebuilt, `instances` (object name, column-major transform), `lights` and
     `environment` (world.Environment or None) for the whole scene, `materials` material key ->
-    plain material description for new or changed materials. `full` rebuilds every object."""
+    plain material description for new or changed materials, `textures` image source ->
+    textures.TexturePixels for images not sent before. `full` rebuilds every object."""
 
     def __init__(self, full):
         self.full = full
         self.wire_radius = None  # Wireframe shading: the wires' radius in Blender units
         self.meshes = {}
         self.materials = {}
+        self.textures = {}
         self.instances = []
         self.lights = []
         self.environment = None
@@ -351,6 +401,8 @@ class Snapshot:
         else:
             self.meshes.update(newer.meshes)
             self.materials.update(newer.materials)
+        # Pixels are sent once per image (SceneCapture.sent_textures): a full capture keeps them.
+        self.textures.update(newer.textures)
         self.instances = newer.instances
         self.lights = newer.lights
         self.environment = newer.environment
@@ -447,6 +499,8 @@ class SceneCapture:
         # How the stream shades (shading.py). A change takes a full capture: Streamer.follow_shading.
         self.shading = Shading()
         self.wire_radius = None
+        self.texture_pixels = {}  # image source -> TexturePixels (None: no pixels), read once
+        self.sent_textures = set()  # image sources whose pixels the worker has had
 
     def capture(self, depsgraph, dirty_objects, full, materials=None):
         """`dirty_objects`: names whose evaluated geometry may have changed. `materials`: plain
@@ -501,6 +555,7 @@ class SceneCapture:
             snapshot.environment = self.capture_environment(depsgraph.scene)
         else:
             snapshot.environment = self.capture_studio()
+        self.capture_textures(snapshot)
         # Solid and Wireframe replace the exported materials (shading.shaded_description).
         descriptions = {
             key: shaded_description(key, description, self.shading)
@@ -514,6 +569,31 @@ class SceneCapture:
         used_keys = {part[3] for parts in self.meshes.values() if parts for part in parts}
         self.diagnostics.update(self.materials, used_keys, self.material_support)
         return snapshot
+
+    def capture_textures(self, snapshot):
+        """Reads the pixels of every image the snapshot's materials draw, once per image, and puts
+        those the worker has not had into the snapshot. Each such material's base colour becomes
+        its image's mean colour; an image without pixels (a missing file) leaves the material
+        untextured, with a warning."""
+        for key, description in list(snapshot.materials.items()):
+            texture = getattr(description, "base_color_texture", None)
+            if texture is None:
+                continue
+            source = texture.source
+            if source not in self.texture_pixels:
+                image = bpy_images().get(source[1])
+                self.texture_pixels[source] = textures.texture_pixels(image) if image is not None else None
+            pixels = self.texture_pixels[source]
+            if pixels is None:
+                snapshot.materials[key] = dataclasses.replace(
+                    description, base_color_texture=None,
+                    warnings=description.warnings + (f"Image '{source[1]}' has no pixels; using viewport colour.",),
+                )
+                continue
+            snapshot.materials[key] = dataclasses.replace(description, base_color=pixels.mean)
+            if source not in self.sent_textures:
+                snapshot.textures[source] = pixels
+                self.sent_textures.add(source)
 
     def capture_studio(self):
         """The viewport's studio HDRI (Material Preview, or Rendered without the World), or None.
@@ -568,9 +648,10 @@ VOLUME_POLL_SECONDS = 0.25  # how often the sync worker checks where the app vol
 
 
 def part_key(part):
-    """The chunk a part can join: its material and whether it carries normals. Smooth and flat
-    parts never share a chunk: one geometry has normals or none."""
-    return part[3], part[1] is not None
+    """The chunk a part can join: its material, whether it carries normals and whether it carries
+    UVs. Smooth and flat parts never share a chunk: one geometry has normals or none; likewise UVs
+    (an image material on a mesh without a UV map has none)."""
+    return part[3], part[1] is not None, part_uvs(part) is not None
 
 
 class Chunk:
@@ -647,6 +728,8 @@ class SceneMirror:
         self.renderer = device.new("Renderer", subtype)
         self.groups = {}  # object name -> (group, [surfaces, geometries], triangles), None: no faces
         self.materials = {}  # material key -> material
+        self.images = {}  # image source -> device-owned UFIXED8_RGBA_SRGB 2D array of its texels
+        self.samplers = {}  # TextureReference -> image2D sampler, shared by every material using it
         self.material_models = {}  # material key -> selected cached support
         self.surface_materials = {}  # surface -> material key, for rebinding shared materials
         self.material_descriptions = {}  # material key -> latest plain description
@@ -702,8 +785,51 @@ class SceneMirror:
             self.device.set(handle, name, data_type, value)
         self.device.commit(handle)
 
+    def add_images(self, pixels_by_source):
+        """A device array per image the worker has not had; the pixels are not kept."""
+        for source, pixels in pixels_by_source.items():
+            if source in self.images or pixels is None:
+                continue
+            self.images[source] = self.device.array2d(
+                anari.UFIXED8_RGBA_SRGB, pixels.width, pixels.height, pixels.data, 4
+            )
+
+    def sampler(self, texture):
+        """The image2D sampler drawing `texture` through the mesh's UVs (vertex.attribute0), or
+        None while its image has no pixels here."""
+        if texture in self.samplers:
+            return self.samplers[texture]
+        image = self.images.get(texture.source)
+        if image is None:
+            return None
+        device = self.device
+        handle = device.new("Sampler", "image2D")
+        device.set(handle, "image", anari.ARRAY2D, image)
+        device.set(handle, "inAttribute", anari.STRING, "attribute0")
+        device.set(handle, "filter", anari.STRING, texture.interpolation)
+        device.set(handle, "wrapMode1", anari.STRING, texture.extension)
+        device.set(handle, "wrapMode2", anari.STRING, texture.extension)
+        device.commit(handle)
+        self.samplers[texture] = handle
+        return handle
+
+    def resolve_textures(self, parameters, description):
+        """`parameters` with each TextureReference replaced by its sampler, or by the description's
+        constant colour (the image's mean) when the image has no pixels here."""
+        resolved = []
+        for name, data_type, value in parameters:
+            if data_type == anari.SAMPLER:
+                handle = self.sampler(value)
+                if handle is None:
+                    resolved.append((name, anari.FLOAT32_VEC3, description.base_color))
+                    continue
+                value = handle
+            resolved.append((name, data_type, value))
+        return resolved
+
     def update_material(self, key, description):
         support, parameters, _warnings = material_export(description, self.material_support)
+        parameters = self.resolve_textures(parameters, description)
         previous = self.materials.get(key)
         if previous is not None and self.material_models[key].subtype == support.subtype:
             self.write_material(previous, parameters)
@@ -741,8 +867,10 @@ class SceneMirror:
         owned = []
         surfaces = []
         triangles = 0
-        for positions, normals, indices, key in parts:
-            wire = is_wire((positions, normals, indices, key))
+        for part in parts:
+            positions, normals, indices, key = part[:4]
+            uvs = part_uvs(part)
+            wire = is_wire(part)
             geometry = device.new("Geometry", "cylinder" if wire else "triangle")
             owned.append(geometry)
             arrays = [
@@ -752,6 +880,8 @@ class SceneMirror:
             ]
             if normals is not None:
                 arrays.append(("vertex.normal", anari.FLOAT32_VEC3, normals, 12))
+            if uvs is not None:  # read by the image's sampler (inAttribute attribute0)
+                arrays.append(("vertex.attribute0", anari.FLOAT32_VEC2, uvs, 8))
             for name, data_type, data, item_bytes in arrays:
                 array = device.array(data_type, len(data), data, item_bytes)
                 device.set(geometry, name, anari.ARRAY1D, array)
@@ -851,11 +981,14 @@ class SceneMirror:
         if not chunk.members:
             self.chunks.remove(chunk)
             return
-        material, smooth = chunk.key
-        positions, normals, indices = [], [], []
+        material, smooth, _textured = chunk.key
+        positions, normals, indices, uvs = [], [], [], []
         offset = 0
         for name, index in chunk.members:
-            part_positions, part_normals, part_indices, _key = self.parts[name][index]
+            part = self.parts[name][index]
+            part_positions, part_normals, part_indices, _key = part[:4]
+            if part_uvs(part) is not None:  # one material: every member has UVs or none has
+                uvs.append(part_uvs(part))
             matrix = np.array(self.batched[name][1], dtype=np.float32).reshape(4, 4).T
             rotation = matrix[:3, :3]
             positions.append(part_positions @ rotation.T + matrix[:3, 3])
@@ -871,6 +1004,8 @@ class SceneMirror:
             np.ascontiguousarray(np.concatenate(indices), dtype=np.uint32),
             material,
         )
+        if len(uvs) == len(chunk.members):
+            merged += (np.ascontiguousarray(np.concatenate(uvs), dtype=np.float32),)
         chunk.entry = self.build_group([merged])
         chunk.instance = self.device.new("Instance", "transform")
         self.device.set(chunk.instance, "group", anari.GROUP, chunk.entry[0])
@@ -906,6 +1041,7 @@ class SceneMirror:
             self.bounds.clear()
         if snapshot.wire_radius:
             self.wire_radius = snapshot.wire_radius
+        self.add_images(snapshot.textures)
         self.update_materials(snapshot.materials)
         now = time.monotonic()
         for name, parts in snapshot.meshes.items():
@@ -949,7 +1085,7 @@ class SceneMirror:
             parts = self.parts.get(name) or []
             if not parts:
                 return None
-            corners = np.concatenate([positions for positions, _normals, _indices, _key in parts])
+            corners = np.concatenate([part[0] for part in parts])
             self.bounds[name] = (corners.min(axis=0), corners.max(axis=0))
         return self.bounds[name]
 
@@ -1141,6 +1277,9 @@ class SceneMirror:
         self.parts.clear()
         for handle in self.instances + self.lights + list(self.materials.values()):
             device.release(handle)
+        for handle in list(self.samplers.values()) + list(self.images.values()):
+            device.release(handle)
+        self.samplers, self.images = {}, {}
         self.instances, self.lights, self.materials = [], [], {}
         self.lamps, self.environment, self.environment_description = [], None, None
         self.instance_slots, self.light_parameters = {}, None

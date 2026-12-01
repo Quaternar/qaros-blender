@@ -22,12 +22,14 @@ LIGHT = 512
 MATERIAL = 513
 RENDERER = 514
 SURFACE = 515
+SAMPLER = 516
 WORLD = 519
 INT32 = 1016
 UINT32 = 1020
 UINT32_VEC2 = 1021
 UINT32_VEC3 = 1022
 FLOAT32 = 1068
+FLOAT32_VEC2 = 1069
 FLOAT32_VEC3 = 1070
 FLOAT32_VEC4 = 1071
 UFIXED8_RGBA_SRGB = 2003
@@ -70,6 +72,7 @@ _SIGNATURES = {
     "anariNewLight": (_handle, [_handle, ctypes.c_char_p]),
     "anariNewCamera": (_handle, [_handle, ctypes.c_char_p]),
     "anariNewRenderer": (_handle, [_handle, ctypes.c_char_p]),
+    "anariNewSampler": (_handle, [_handle, ctypes.c_char_p]),
     "anariGetObjectSubtypes": (ctypes.POINTER(ctypes.c_char_p), [_handle, ctypes.c_int]),
     "anariGetObjectInfo": (
         ctypes.c_void_p, [_handle, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
@@ -125,15 +128,23 @@ def _strings(pointer):
 class MaterialSupport:
     """A device's copied material metadata; safe to read without calling ANARI during a render."""
 
-    def __init__(self, subtype, parameters, alpha_modes, fallback_reason=None, matte=None):
+    def __init__(self, subtype, parameters, alpha_modes, fallback_reason=None, matte=None, image_samplers=False):
         self.subtype = subtype
         self.parameters = frozenset(parameters)
         self.alpha_modes = frozenset(alpha_modes)
         self.fallback_reason = fallback_reason
         self.matte = matte
+        # Whether the device has an image2D sampler taking a 2D array: Device.material_support.
+        self.image_samplers = image_samplers
 
     def supports(self, name, data_type):
         return (name, data_type) in self.parameters
+
+    @property
+    def supports_textures(self):
+        """Whether an image can colour this model: an image2D sampler, and the colour parameter
+        advertised as a sampler too."""
+        return self.image_samplers and self.supports(self.color_parameter, SAMPLER)
 
     @property
     def color_parameter(self):
@@ -268,6 +279,7 @@ class Device:
         """Select once before publishing a scene. Only constant RGB colour is mandatory; other
         parameters remain individually detectable so reduced backends still have a usable model."""
         subtypes = self.object_subtypes(MATERIAL)
+        image_samplers = self.image_sampler_support()
         rejected = []
         models = {}
         for subtype, color in (("physicallyBased", "baseColor"), ("matte", "color")):
@@ -282,7 +294,7 @@ class Device:
                 self.parameter_string_values(MATERIAL, subtype, "alphaMode")
                 if ("alphaMode", STRING) in parameters else ()
             )
-            models[subtype] = MaterialSupport(subtype, parameters, alpha_modes)
+            models[subtype] = MaterialSupport(subtype, parameters, alpha_modes, image_samplers=image_samplers)
         if "physicallyBased" in models:
             preferred = models["physicallyBased"]
             preferred.matte = models.get("matte")
@@ -292,6 +304,13 @@ class Device:
             preferred.fallback_reason = "; ".join(rejected) or None
             return preferred
         raise AnariError("No usable ANARI material: " + "; ".join(rejected))
+
+    def image_sampler_support(self):
+        """Whether the backend has an `image2D` sampler reading a 2D array `image`. Queried once,
+        like material_support."""
+        if "image2D" not in self.object_subtypes(SAMPLER):
+            return False
+        return ("image", ARRAY2D) in self.object_parameters(SAMPLER, "image2D")
 
     def environment_support(self, require_visible=True):
         """Whether the backend can light the scene with an environment image it does not draw: an
@@ -352,7 +371,7 @@ class Device:
         if data_type == STRING:
             self.api.anariSetParameter(self.handle, obj, name, data_type, ctypes.c_char_p(value.encode()))
             return
-        if data_type in (ARRAY1D, ARRAY2D, CAMERA, GEOMETRY, GROUP, INSTANCE, LIGHT, MATERIAL, RENDERER, SURFACE, WORLD):
+        if data_type in (ARRAY1D, ARRAY2D, CAMERA, GEOMETRY, GROUP, INSTANCE, LIGHT, MATERIAL, RENDERER, SAMPLER, SURFACE, WORLD):
             holder = ctypes.c_void_p(value)
         elif data_type in (BOOL, INT32, DATA_TYPE):
             holder = ctypes.c_int32(int(value))
@@ -360,7 +379,7 @@ class Device:
             holder = ctypes.c_uint32(int(value))
         elif data_type == FLOAT32:
             holder = ctypes.c_float(value)
-        elif data_type in (FLOAT32_VEC3, FLOAT32_VEC4, FLOAT32_BOX3, FLOAT32_MAT4):
+        elif data_type in (FLOAT32_VEC2, FLOAT32_VEC3, FLOAT32_VEC4, FLOAT32_BOX3, FLOAT32_MAT4):
             holder = (ctypes.c_float * len(value))(*value)
         elif data_type in (UINT32_VEC2, UINT32_VEC3):
             holder = (ctypes.c_uint32 * len(value))(*value)

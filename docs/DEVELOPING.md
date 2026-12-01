@@ -105,6 +105,12 @@ sequenceDiagram
   instance such an object creates; its update tags the object so the depsgraph handler runs.
 - **Materials:** constant inputs of the active Principled BSDF (`materials.py`); the device's
   advertised capabilities decide what each backend gets.
+- **Image textures** (`textures.py`, `sync.py`): an Image Texture on Base Color becomes a
+  `TextureReference` on the description; `SceneCapture.capture_textures` reads each image's pixels
+  once per stream (sRGB RGBA8, at most 4096 a side) into `Snapshot.textures`; textured parts carry
+  UVs as a fifth item (`part_uvs`, `vertex.attribute0`); `SceneMirror` keeps one device array per
+  image and one `image2D` sampler per `TextureReference`. Without sampler support: the mean colour.
+  Live check: `demo/texture_check.py` (it unloads an installed add-on first, so the checkout runs).
 - **Controls panel** (`panel.py`, `controls.py`, `protocol.py`, `blender_panels.py`): the page is
   served over the device's session. Edits are queued per control on the QAR thread and applied by
   the UI thread every 50 ms, latest value first; a released drag is one undo step. The panel keeps

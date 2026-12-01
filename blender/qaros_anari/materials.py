@@ -7,6 +7,18 @@ from . import anari, blender_support
 
 
 @dataclass(frozen=True, slots=True)
+class TextureReference:
+    """An Image Texture node feeding Base Color, in plain values. `source` identifies the image's
+    pixels (world.image_source): a new file, size or colour space makes a new texture. `uv_map` is
+    the UV map it reads ("": the mesh's active render UV map, as Blender's default)."""
+
+    source: tuple
+    uv_map: str = ""
+    interpolation: str = "linear"  # ANARI image2D filter: linear or nearest
+    extension: str = "repeat"  # ANARI wrap mode: repeat, clampToEdge or mirrorRepeat
+
+
+@dataclass(frozen=True, slots=True)
 class MaterialDescription:
     base_color: tuple[float, float, float] = (0.8, 0.8, 0.8)
     opacity: float = 1.0
@@ -18,6 +30,9 @@ class MaterialDescription:
     warnings: tuple[str, ...] = ()
     # Material > Viewport Display > Color: what Blender's Solid shading draws (shading.py).
     viewport_color: tuple[float, float, float] = (0.8, 0.8, 0.8)
+    # Base Color from an image (None: the constant base_color). base_color then holds the image's
+    # mean colour once its pixels are read: what a backend without image samplers draws.
+    base_color_texture: TextureReference | None = None
 
     @property
     def emissive(self):
@@ -90,6 +105,62 @@ def principled_shader(tree):
     return None, "Surface shader path has no input; using viewport colour."
 
 
+EXTENSIONS = {"REPEAT": "repeat", "EXTEND": "clampToEdge", "MIRROR": "mirrorRepeat"}
+
+
+def linked_node(socket):
+    """The node feeding `socket` through reroutes, or None when unlinked, muted or ambiguous."""
+    seen = set()
+    while socket is not None and socket.is_linked:
+        links = [link for link in socket.links if not link.is_muted]
+        if len(links) != 1:
+            return None
+        node = links[0].from_node
+        if node.as_pointer() in seen or node.mute:
+            return None
+        seen.add(node.as_pointer())
+        if node.type != "REROUTE":
+            return node
+        socket = node.inputs[0] if node.inputs else None
+    return None
+
+
+def base_color_texture(node, warnings):
+    """The TextureReference of an Image Texture node feeding `node`'s Base Color, or None. Only
+    the image's colour output, read through a UV map, is followed: a Mix, a ramp or a Mapping in
+    between are not evaluated."""
+    socket = node.inputs.get("Base Color")
+    texture = linked_node(socket)
+    if texture is None or texture.type != "TEX_IMAGE":
+        return None  # constant_input reports the linked Base Color
+    direct = [link for link in socket.links if not link.is_muted and link.from_node == texture]
+    if direct and direct[0].from_socket.name == "Alpha":
+        warnings.append("Base Color uses the image's Alpha output; drawing its colour.")
+    image = texture.image
+    if image is None:
+        warnings.append("Image Texture has no image; using viewport colour.")
+        return None
+    if image.source not in ("FILE", "GENERATED"):
+        warnings.append(f"Image '{image.name}' is a {image.source.lower()} image; using its first frame.")
+    if texture.projection != "FLAT":
+        warnings.append(f"Image Texture projection {texture.projection} is drawn as Flat.")
+    uv_map = ""
+    vector = linked_node(texture.inputs.get("Vector"))
+    if vector is not None:
+        if vector.type == "UVMAP":
+            uv_map = vector.uv_map
+        else:
+            warnings.append(f"Texture coordinates from {vector.bl_label} are not evaluated; using the UV map.")
+    from .world import image_source  # world imports numpy-heavy helpers; keep this module light
+
+    return TextureReference(
+        source=image_source(image),
+        uv_map=uv_map,
+        interpolation="nearest" if texture.interpolation == "Closest" else "linear",
+        extension=EXTENSIONS.get(texture.extension, "repeat"),
+    )
+
+
 def material_description(material):
     """Copy the connected shader's constants, without retaining Blender data or evaluating links."""
     if material is None:
@@ -109,7 +180,11 @@ def material_description(material):
             viewport_color=viewport[:3],
         )
     warnings = []
-    base_color = tuple(constant_input(node, "Base Color", viewport, warnings, "viewport colour"))[:3]
+    texture = base_color_texture(node, warnings)
+    if texture is not None:
+        base_color = viewport[:3]  # replaced by the image's mean colour once its pixels are read
+    else:
+        base_color = tuple(constant_input(node, "Base Color", viewport, warnings, "viewport colour"))[:3]
     opacity = scalar_input(node, "Alpha", 1.0, warnings, "full opacity", 1.0)
     metallic = scalar_input(node, "Metallic", 0.0, warnings, "non-metallic", 1.0)
     roughness = scalar_input(node, "Roughness", 0.5, warnings, "roughness 0.5", 1.0)
@@ -125,6 +200,7 @@ def material_description(material):
     return MaterialDescription(
         base_color, opacity, metallic, roughness, emission_color, emission_strength,
         is_principled=True, warnings=tuple(warnings), viewport_color=viewport[:3],
+        base_color_texture=texture,
     )
 
 
@@ -137,8 +213,15 @@ def material_descriptions(materials):
 def material_export(description, preferred):
     """Choose a cached model and its typed parameters without making any ANARI calls."""
     support = preferred.matte if not description.is_principled and preferred.matte is not None else preferred
-    parameters = [(support.color_parameter, anari.FLOAT32_VEC3, description.base_color)]
     warnings = []
+    texture = description.base_color_texture
+    if texture is not None and support.supports_textures:
+        # The value is the TextureReference: SceneMirror swaps in that image's sampler.
+        parameters = [(support.color_parameter, anari.SAMPLER, texture)]
+    else:
+        if texture is not None:
+            warnings.append("Backend cannot draw image textures; using the image's mean colour.")
+        parameters = [(support.color_parameter, anari.FLOAT32_VEC3, description.base_color)]
     opacity = description.opacity
     if opacity < 1.0 and not support.supports_blend:
         opacity = 1.0
