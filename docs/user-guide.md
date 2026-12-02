@@ -291,5 +291,6 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 - **Moving many objects at once is slower:** objects in motion are drawn one by one until they rest for about 2 s.
 - **Geometry:** meshes, and curves and volumes as far as they convert to a mesh.
 - **Gaussian splats and point clouds are not streamed.** This covers point cloud and Gaussian splat objects (Blender 5.3 and later) and meshes with vertices but no faces, such as a 3DGS PLY imported as loose vertices in Blender 5.2 or earlier. **Diagnostics** and **Active Object** list each as **'name': Gaussian splats and point clouds are not streamed** (**'name': has no faces: not streamed** for other meshes without faces), and the same line is written once per object to Blender's console as `[qaros-anari] ...`. **Fit Scene to Volume** leaves them out, so it frames only what is streamed.
+- **Image textures** stream as 8-bit images of at most 4096 pixels a side, through UV maps only (Flat projection), on the inputs and nodes under [Image textures](#image-textures). Known gaps and untested cases: [Quaternar#826](https://github.com/Quaternar/Quaternar/issues/826).
 - **One app volume per Blender,** placed at the scene's world origin; no camera, collection or origin object is used to place it.
 - Windows only.
