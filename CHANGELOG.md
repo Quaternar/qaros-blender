@@ -17,8 +17,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
   make), a **Mix** with a constant colour and **Emission Strength** carry over; Closest
   interpolation and the Extend and Mirror extensions too. Painting an image updates the stream
   within a moment. Solid shading with **Color: Texture** shows the Base Color image.
-- What each renderer draws: VisGL every input except normal maps; VisRTX all of them; Helide Base
-  Color only. An input a renderer cannot draw shows the image's average, with a note in
+- What each renderer draws: VisGL and VisRTX all of them (VisGL normal maps need a QAROS whose
+  VisGL draws them); Helide Base Color only. An input a renderer cannot draw shows the image's average, with a note in
   **Diagnostics**. Images are averaged down to at most 4096 pixels a side. Other nodes between an
   image and its input (ramps, math, procedural textures) are not followed: the input keeps its
   constant value, and **Diagnostics** names the node.

@@ -53,11 +53,15 @@ class RenderedTextureTests(unittest.TestCase):
         cls.device.commit()
         cls.support = cls.device.material_support()
 
-    def scene(self, setup, sun_rotation=(math.radians(90), 0.0, math.radians(-70))):
-        """A 2 m plane facing the camera (Blender -Y), a sun, the material setup(tree, shader) makes."""
+    def scene(self, setup, sun_rotation=(math.radians(90), 0.0, math.radians(-70)), smooth=False):
+        """A 2 m plane facing the camera (Blender -Y), a sun, the material setup(tree, shader) makes.
+
+        smooth: Shade Smooth, so the plane is sent with vertex normals (flat faces are sent without)."""
         bpy.ops.wm.read_factory_settings(use_empty=True)
         bpy.ops.mesh.primitive_plane_add(size=2.0, rotation=(math.pi / 2, 0, 0))
         plane = bpy.context.active_object
+        for polygon in plane.data.polygons:
+            polygon.use_smooth = smooth
         material = bpy.data.materials.new("Textured")
         if bpy.app.version < (5, 0, 0):
             material.use_nodes = True
@@ -175,12 +179,48 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertGreater(left[1], left[0] + 20)
         self.assertGreater(right[0], right[1] + 20)
 
-    def test_normal_map_tilts_light_as_cycles_does(self):
+    def test_every_image_input_with_a_flat_normal_map_renders_as_without_it(self):
+        """All image inputs on one material: a flat normal map changes nothing. Catches a backend whose
+        shader for that many samplers fails (VisGL cut it short and drew the surface black)."""
         if self.support.subtype != "physicallyBased":
             self.skipTest(f"{BACKEND} has no physically based material")
-        if BACKEND == "visgl":
-            # VisGL advertises a normal sampler but does not draw it (2026-12-01): a known backend gap.
-            self.skipTest("VisGL does not draw normal maps")
+
+        def textured(normal_map):
+            def setup(tree, shader):
+                links = tree.links
+                links.new(image_node(tree, uniform("Colour", (0.8, 0.6, 0.4, 1.0))).outputs["Color"],
+                          shader.inputs["Base Color"])
+                links.new(image_node(tree, uniform("Metal", (0.0, 0.0, 0.0, 1.0))).outputs["Color"],
+                          shader.inputs["Metallic"])
+                links.new(image_node(tree, uniform("Rough", (0.5, 0.5, 0.5, 1.0))).outputs["Color"],
+                          shader.inputs["Roughness"])
+                links.new(image_node(tree, uniform("Glow", (0.0, 0.0, 0.0, 1.0))).outputs["Color"],
+                          shader.inputs["Emission Color"])
+                if normal_map:
+                    node = tree.nodes.new("ShaderNodeNormalMap")
+                    links.new(image_node(tree, uniform("Flat", (0.5, 0.5, 1.0, 1.0))).outputs["Color"],
+                              node.inputs["Color"])
+                    links.new(node.outputs["Normal"], shader.inputs["Normal"])
+            return setup
+
+        for smooth in (False, True):
+            self.scene(textured(False), smooth=smooth)
+            without = self.centre(self.render())
+            self.scene(textured(True), smooth=smooth)
+            with_map = self.centre(self.render())
+            with self.subTest(smooth=smooth):
+                self.assertGreater(without, 20.0, "the lit plane itself is dark")
+                self.assertAlmostEqual(with_map, without, delta=4.0)
+
+    def test_normal_map_tilts_light_as_cycles_does(self):
+        self.check_normal_map(smooth=False)
+
+    def test_normal_map_on_smooth_faces_tilts_light_as_cycles_does(self):
+        self.check_normal_map(smooth=True)
+
+    def check_normal_map(self, smooth):
+        if self.support.subtype != "physicallyBased":
+            self.skipTest(f"{BACKEND} has no physically based material")
 
         def normal_map(rgba):
             def setup(tree, shader):
@@ -196,12 +236,12 @@ class RenderedTextureTests(unittest.TestCase):
                                  ("+y", (0.5, 0.85, 0.85, 1.0), (math.radians(20), 0.0, 0.0)),
                                  ("-y", (0.5, 0.15, 0.85, 1.0), (math.radians(20), 0.0, 0.0))):
             if sun is None:
-                self.scene(normal_map(rgba))
+                self.scene(normal_map(rgba), smooth=smooth)
             else:
-                self.scene(normal_map(rgba), sun)
+                self.scene(normal_map(rgba), sun, smooth=smooth)
             brightness[label] = self.centre(self.render())
-        self.assertGreater(brightness["-x"], brightness["+x"] + 40)
-        self.assertGreater(brightness["+y"], brightness["-y"] + 40)
+        self.assertGreater(brightness["-x"], brightness["+x"] + 40, brightness)
+        self.assertGreater(brightness["+y"], brightness["-y"] + 40, brightness)
 
 
 if __name__ == "__main__":
