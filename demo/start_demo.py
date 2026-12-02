@@ -55,6 +55,10 @@ OPTIONS = options(sys.argv)
 
 def enable_addon():
     if OPTIONS["addon_dir"]:
+        # Blender enabled the installed add-on at startup: unload it, so the checkout's code runs.
+        addon_utils.disable("qaros_anari")
+        for module in [m for m in sys.modules if m == "qaros_anari" or m.startswith("qaros_anari.")]:
+            del sys.modules[module]
         sys.path.insert(0, OPTIONS["addon_dir"])
     addon_utils.enable("qaros_anari", default_set=True, handle_error=lambda error: log(f"add-on failed: {error!r}"))
     if "qaros_anari" not in bpy.context.preferences.addons:
