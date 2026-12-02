@@ -241,8 +241,10 @@ class MaterialSupportTests(unittest.TestCase):
         self.assertEqual(support.missing_parameters, ("emissive",))
         self.assertEqual(support.alpha_modes, {"opaque", "blend", "mask"})
         self.assertTrue(support.supports_blend)
+        self.assertFalse(support.image_samplers)  # the fake advertises no sampler subtypes
         self.assertEqual(api.queries, [
             (123, anari.MATERIAL),
+            (123, anari.SAMPLER),
             (123, anari.MATERIAL, b"physicallyBased", b"parameter", anari.PARAMETER_LIST),
             (123, anari.MATERIAL, b"physicallyBased", b"alphaMode", anari.STRING, b"value", anari.STRING_LIST),
             (123, anari.MATERIAL, b"matte", b"parameter", anari.PARAMETER_LIST),

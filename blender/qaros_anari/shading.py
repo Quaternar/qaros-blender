@@ -6,7 +6,7 @@ tested; `from_view` reads a View3DShading duck-typed.
 | Viewport | Stream |
 |---|---|
 | Wireframe | the mesh edges as thin cylinders, one light grey matte material, studio light |
-| Solid | matte, in Blender's solid colour (material viewport colour, or the single colour), studio light |
+| Solid | matte, in Blender's solid colour (material viewport colour, the single colour, or with Color: Texture the Base Color image), studio light |
 | Material Preview | the exported materials; scene lights and World only when the viewport uses them, else the viewport's studio HDRI |
 | Rendered | the exported materials, scene lights and World (the stream before this mode existed), or the studio HDRI when the viewport leaves the World out |"""
 from dataclasses import dataclass, field
@@ -116,6 +116,12 @@ def shaded_description(key, description, shading):
         color = description.base_color
     elif shading.color_type == "MATERIAL" and key and not key.startswith(COLOR_KEY_PREFIX):
         color = description.viewport_color
+    elif shading.color_type == "TEXTURE" and description.texture("base_color") is not None:
+        # Blender's Solid Texture colour: the Base Color image, unlit by the material's other inputs.
+        return MaterialDescription(
+            base_color=description.base_color, viewport_color=description.viewport_color,
+            textures=(("base_color", description.texture("base_color")),),
+        )
     else:
         # Object, Random and Texture colours, and faces without a material: Blender's grey.
         color = SOLID_GREY

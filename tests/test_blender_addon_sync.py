@@ -777,7 +777,7 @@ class MaterialExportTests(unittest.TestCase):
     def test_objects_with_several_parts_merge_every_part(self):
         count = sync.BATCH_MIN_OBJECTS
         self.multi_part_scene(count, odd_one=True)
-        self.assertEqual(sorted(chunk.key for chunk in self.mirror.chunks), [("Body", True), ("Cap", False)])
+        self.assertEqual(sorted(chunk.key for chunk in self.mirror.chunks), [("Body", True, False), ("Cap", False, False)])
         self.assertTrue(all(len(chunk.members) == count for chunk in self.mirror.chunks))
         # The odd object's 'Rare' part has no company, so the whole object stays standalone.
         self.assertEqual(set(self.mirror.groups), {"Odd"})
@@ -811,7 +811,7 @@ class MaterialExportTests(unittest.TestCase):
         identity = np.eye(4, dtype=np.float32).flatten().tolist()
         snapshot.instances = [(name, identity) for name in snapshot.meshes]
         self.mirror.apply(snapshot)
-        self.assertEqual(sorted(chunk.key for chunk in self.mirror.chunks), [("Shared", False), ("Shared", True)])
+        self.assertEqual(sorted(chunk.key for chunk in self.mirror.chunks), [("Shared", False, False), ("Shared", True, False)])
         flat_chunk = next(chunk for chunk in self.mirror.chunks if not chunk.key[1])
         geometry = next(h for h in flat_chunk.entry[1] if self.device.objects[h]["kind"] == "Geometry")
         self.assertNotIn("vertex.normal", self.device.objects[geometry]["parameters"])

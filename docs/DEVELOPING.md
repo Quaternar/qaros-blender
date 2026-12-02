@@ -105,6 +105,23 @@ sequenceDiagram
   instance such an object creates; its update tags the object so the depsgraph handler runs.
 - **Materials:** constant inputs of the active Principled BSDF (`materials.py`); the device's
   advertised capabilities decide what each backend gets.
+- **Image textures** (`texture_graph.py`, `textures.py`, `sync.py`):
+  - `texture_graph.principled_textures` walks each Principled input back to an Image Texture and
+    folds the nodes on the way into the sampler's affine form (`inTransform`, `outTransform`,
+    `outOffset`); `MaterialDescription.textures` holds `(input, TextureReference)`.
+  - `SceneCapture.capture_textures` reads each image once per encoding (`srgb` colour, `linear`
+    data; at most 4096 a side) into `Snapshot.textures`, keyed `(source, encoding)`, and sets each
+    textured input's constant to the image's average through its transforms (the no-sampler
+    fallback). `invalidate_images` drops repainted images; `Streamer.note_repaint` flushes them at
+    most every `REPAINT_SECONDS`.
+  - Parts: `(positions, normals, indices, key[, uvs[, tangents]])`; `part_uvs`, `part_tangents`,
+    `part_tangents_from` (per welded vertex, n-gons too).
+  - `SceneMirror`: one array per `(source, encoding)`, one `image2D` sampler per `TextureReference`;
+    `resolve_textures` swaps references for samplers or constants; parameters no longer sent are
+    unset.
+  - Tests: `test_blender_textures.py` (no device), `test_blender_textures_rendered.py` (device,
+    each input against its constant or Cycles). Live check: `demo/texture_check.py` (it unloads an
+    installed add-on first, so the checkout runs).
 - **Controls panel** (`panel.py`, `controls.py`, `protocol.py`, `blender_panels.py`): the page is
   served over the device's session. Edits are queued per control on the QAR thread and applied by
   the UI thread every 50 ms, latest value first; a released drag is one undo step. The panel keeps
