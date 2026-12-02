@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-02
+
 ### Added
 
 - Image textures stream. An Image Texture on the Principled shader's **Base Color**, **Metallic**,
