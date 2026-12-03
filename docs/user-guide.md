@@ -282,7 +282,7 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 - **glTF imports** (packed occlusion/roughness/metallic through **Separate Color**, normal map) stream without notes.
 - Shown in **Material Preview** and **Rendered** shading, and in **Solid** with **Color: Texture** (Base Color only).
 - **Painting** an image updates the stream within a moment (at most about three times a second for large images).
-- An image is averaged down to at most **Texture size** ([preferences](#preferences), 4096 by default) pixels a side; an emission image with values above 1 to at most 2048, since it takes four times the memory (64 MB at 2048 × 2048). Where a renderer cannot draw an input's image it shows the image's average, with a note in **Diagnostics**.
+- An image is averaged down to at most **Texture size** ([preferences](#preferences), 4096 by default) pixels a side; an emission image with values above 1 to at most 2048, since it takes four times the memory (64 MB at 2048 × 2048). Where a renderer cannot draw an input's image it shows the image's average, with a note in **Diagnostics**; a matte renderer (Helide, OSPRay) draws only Base Color (and on OSPRay Alpha) and leaves the other inputs out, with a note.
 
 ## Troubleshooting
 

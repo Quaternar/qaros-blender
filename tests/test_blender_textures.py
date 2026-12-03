@@ -989,6 +989,39 @@ class MirrorTests(unittest.TestCase):
         (geometry,) = device.of_kind("Geometry")
         self.assertIn("vertex.tangent", device.objects[geometry]["parameters"])
 
+    def test_a_matte_backend_draws_the_base_color_image_and_names_every_other_image(self):
+        # Helide: matte only, colour and opacity as samplers, no alpha blending.
+        separate = node(self.material, "ShaderNodeSeparateColor")
+        link(self.material, image_node(self.material).outputs["Color"], separate.inputs["Color"])
+        link(self.material, separate.outputs["Green"], shader(self.material).inputs["Roughness"])
+        link(self.material, separate.outputs["Blue"], shader(self.material).inputs["Metallic"])
+        link(self.material, image_node(self.material).outputs["Alpha"], shader(self.material).inputs["Alpha"])
+        link(self.material, image_node(self.material).outputs["Color"], shader(self.material).inputs["Emission Color"])
+        shader(self.material).inputs["Emission Strength"].default_value = 1.0
+        normal_map = node(self.material, "ShaderNodeNormalMap")
+        link(self.material, image_node(self.material).outputs["Color"], normal_map.inputs["Color"])
+        link(self.material, normal_map.outputs["Normal"], shader(self.material).inputs["Normal"])
+        device = TextureDevice()
+        device.support = anari.MaterialSupport(
+            "matte", [("color", anari.FLOAT32_VEC3), ("color", anari.SAMPLER), ("opacity", anari.FLOAT32),
+                      ("opacity", anari.SAMPLER), ("alphaMode", anari.STRING)], ("opaque",), image_samplers=True
+        )
+        self.apply(device)
+        (material,) = device.of_kind("Material")
+        self.assertEqual(device.objects[material]["subtype"], "matte")
+        types = device.objects[material]["types"]
+        self.assertEqual(types["color"], anari.SAMPLER)
+        self.assertEqual(device.objects[material]["parameters"]["alphaMode"], "opaque")
+        for name in ("opacity", "roughness", "metallic", "emissive", "normal"):
+            self.assertNotEqual(types.get(name), anari.SAMPLER, name)
+        _support, _parameters, warnings = materials.material_export(
+            materials.material_description(self.material), device.support
+        )
+        text = "\n".join(warnings)
+        self.assertIn("Alpha's image is drawn opaque", text)
+        for name in ("metallic", "roughness", "emission", "the normal map"):
+            self.assertIn(f"matte materials; {name} is approximated", text)
+
     def test_removing_a_normal_map_unsets_it(self):
         normal_map = node(self.material, "ShaderNodeNormalMap")
         link(self.material, image_node(self.material).outputs["Color"], normal_map.inputs["Color"])
