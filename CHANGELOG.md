@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-03
+
 ### Fixed
 
 - A normal map on **VisGL** with a QAROS older than 0.10.0 no longer streams silently without
