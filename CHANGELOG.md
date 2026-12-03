@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-03
+
 ### Added
 
 - **Diagnostics** says what happens to special image kinds: a UDIM image streams its first tile, a
