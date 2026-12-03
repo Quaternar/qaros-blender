@@ -59,8 +59,9 @@ def plane(name, material, location=(0, 0, 0)):
 class TextureDevice:
     """Records objects and typed writes; advertises samplers when `samplers` is True."""
 
-    def __init__(self, samplers=True):
-        parameters = [("baseColor", anari.FLOAT32_VEC3), ("opacity", anari.FLOAT32), ("alphaMode", anari.STRING),
+    def __init__(self, samplers=True, extensions=()):
+        self.extension_names = tuple(extensions)
+        parameters =[("baseColor", anari.FLOAT32_VEC3), ("opacity", anari.FLOAT32), ("alphaMode", anari.STRING),
                       ("metallic", anari.FLOAT32), ("roughness", anari.FLOAT32), ("emissive", anari.FLOAT32_VEC3)]
         if samplers:  # as VisGL and VisRTX advertise them
             parameters += [(name, anari.SAMPLER) for name in ("baseColor", "opacity", "metallic", "roughness",
@@ -72,6 +73,9 @@ class TextureDevice:
 
     def material_support(self):
         return self.support
+
+    def extensions(self):
+        return self.extension_names
 
     def environment_support(self, require_visible=True):
         return False
@@ -923,11 +927,11 @@ class MirrorTests(unittest.TestCase):
         bpy.ops.wm.read_factory_settings(use_empty=True)
         self.material = textured_material("Tex", image("Checker"))
 
-    def apply(self, device, count=1):
+    def apply(self, device, count=1, backend=None):
         for i in range(count):
             plane(f"P{i}", self.material, location=(i * 3, 0, 0))
         bpy.context.view_layer.update()
-        mirror = sync.SceneMirror(device)
+        mirror = sync.SceneMirror(device, backend)
         mirror.apply(sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True))
         return mirror
 
@@ -1021,6 +1025,37 @@ class MirrorTests(unittest.TestCase):
         self.assertIn("Alpha's image is drawn opaque", text)
         for name in ("metallic", "roughness", "emission", "the normal map"):
             self.assertIn(f"matte materials; {name} is approximated", text)
+
+    def link_normal_map(self):
+        normal_map = node(self.material, "ShaderNodeNormalMap")
+        link(self.material, image_node(self.material).outputs["Color"], normal_map.inputs["Color"])
+        link(self.material, normal_map.outputs["Normal"], shader(self.material).inputs["Normal"])
+
+    def test_visgl_draws_the_normal_map_when_it_lists_the_extension(self):
+        self.link_normal_map()
+        device = TextureDevice(extensions=("ANARI_KHR_GEOMETRY_TRIANGLE", sync.VISGL_NORMAL_MAP))
+        self.apply(device, backend="visgl")
+        (material,) = device.of_kind("Material")
+        self.assertEqual(device.objects[material]["types"]["normal"], anari.SAMPLER)
+
+    def test_an_older_visgl_leaves_the_normal_map_out_and_says_why(self):
+        # It advertises `normal` (TextureDevice does) but ignores it: only the extension tells.
+        self.link_normal_map()
+        device = TextureDevice(extensions=("ANARI_KHR_GEOMETRY_TRIANGLE",))
+        mirror = self.apply(device, backend="visgl")
+        (material,) = device.of_kind("Material")
+        self.assertNotIn("normal", device.objects[material]["parameters"])
+        self.assertEqual(device.objects[material]["types"]["baseColor"], anari.SAMPLER)
+        _support, _parameters, warnings = materials.material_export(
+            materials.material_description(self.material), mirror.material_support
+        )
+        self.assertTrue(any("update QAROS" in w and "Normal drawn flat" in w for w in warnings), warnings)
+
+    def test_the_extension_matters_only_on_visgl(self):
+        self.assertIsNone(sync.normal_map_reason("visrtx", ()))
+        self.assertIsNone(sync.normal_map_reason(None, ()))
+        self.assertIsNone(sync.normal_map_reason("visgl", (sync.VISGL_NORMAL_MAP,)))
+        self.assertIsNotNone(sync.normal_map_reason("visgl", ()))
 
     def test_removing_a_normal_map_unsets_it(self):
         normal_map = node(self.material, "ShaderNodeNormalMap")

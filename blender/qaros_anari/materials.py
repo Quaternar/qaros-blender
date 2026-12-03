@@ -219,6 +219,9 @@ def material_export(description, preferred):
         texture = description.texture(key)
         if texture is None:
             return None
+        if key == "normal" and getattr(support, "normal_map_reason", None):
+            warnings.append(f"{support.normal_map_reason}; {SOCKETS[key]} drawn flat.")
+            return None
         if support.image_samplers and support.supports(name, anari.SAMPLER):
             return texture
         if not support.image_samplers:

@@ -39,6 +39,13 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
   so plastic, paint and wood showed no highlights there. **IOR**, **Specular IOR Level** and, on
   VisRTX, **Specular Tint** now carry over on VisGL and VisRTX.
 
+## [0.8.1] - 2026-12-03
+
+### Fixed
+
+- A normal map on **VisGL** with a QAROS older than 0.10.0 no longer streams silently without
+  relief: the add-on leaves it out and **Diagnostics** says to update QAROS or choose VisRTX.
+
 ## [0.8.0] - 2026-12-02
 
 ### Added

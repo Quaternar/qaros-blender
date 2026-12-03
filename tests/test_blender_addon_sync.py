@@ -196,6 +196,9 @@ class MaterialDevice:
     def material_support(self):
         return self.support
 
+    def extensions(self):
+        return ()
+
     def environment_support(self, require_visible=True):
         # hdri: False (none), True (radiance and visible), "radiance" (no visible advertised).
         return self.hdri is True or (self.hdri == "radiance" and not require_visible)

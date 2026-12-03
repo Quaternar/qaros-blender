@@ -30,6 +30,9 @@ class RecordingDevice:
     def material_support(self):
         return self.support
 
+    def extensions(self):
+        return ()
+
     def environment_support(self, require_visible=True):
         return False
 
