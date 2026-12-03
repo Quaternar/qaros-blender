@@ -258,7 +258,7 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 
 - **Between the image and the input,** these carry over: reroutes, **Separate Color** (RGB), a **Mix** (Mix or Multiply) with a constant factor and a constant other colour, and **Mapping** on the image's **Vector** (tiling, offset, rotation). Anything else (ramps, math, Hue/Saturation, procedural textures) is not followed: the input keeps its constant value, and **Diagnostics** names the node.
 - **UVs:** the map a **UV Map** node names, else the mesh's active render UV map, as Blender does. One UV map per material.
-- **Closest** interpolation and the **Extend** and **Mirror** extensions carry over.
+- **Closest** interpolation and the **Extend**, **Mirror** and **Clip** extensions carry over. **Clip** draws transparent black outside the image, as Blender does; the image is sent once more for it, with a one-pixel border.
 - **Image kinds:**
 
   | Kind | In QAROS |

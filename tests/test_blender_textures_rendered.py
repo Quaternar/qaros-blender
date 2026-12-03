@@ -133,6 +133,31 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertGreater(left[0], left[2] + 20)
         self.assertGreater(right[2], right[0] + 20)
 
+    def test_clip_draws_black_outside_the_image(self):
+        """U scaled by 2: the plane's right half reads outside the image. Clip draws it black, as
+        Blender does; Extend repeats the image's edge there."""
+        def scaled(extension):
+            def setup(tree, shader):
+                node = image_node(tree, uniform("White", (1.0, 1.0, 1.0, 1.0)))
+                node.extension = extension
+                mapping = tree.nodes.new("ShaderNodeMapping")
+                mapping.inputs["Scale"].default_value = (2.0, 1.0, 1.0)
+                coordinates = tree.nodes.new("ShaderNodeTexCoord")
+                tree.links.new(coordinates.outputs["UV"], mapping.inputs["Vector"])
+                tree.links.new(mapping.outputs["Vector"], node.inputs["Vector"])
+                tree.links.new(node.outputs["Color"], shader.inputs["Base Color"])
+            return setup
+
+        brightness = {}
+        for extension in ("CLIP", "EXTEND"):
+            self.scene(scaled(extension))
+            img = self.render()
+            brightness[extension] = (self.left(img)[:, :, :3].mean(), self.right(img)[:, :, :3].mean())
+        (clip_left, clip_right), (extend_left, extend_right) = brightness["CLIP"], brightness["EXTEND"]
+        self.assertGreater(clip_left, 40, brightness)
+        self.assertAlmostEqual(clip_left, extend_left, delta=4, msg=brightness)
+        self.assertLess(clip_right, extend_right - 40, brightness)
+
     def value_pair(self, socket, value, metallic):
         """(rendered with the value as an image, rendered with it as a constant)."""
         def textured(tree, shader):

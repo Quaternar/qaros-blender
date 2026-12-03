@@ -103,22 +103,29 @@ def image_kind(image):
     return True, None
 
 
-def float_pixels(pixels, max_size):
+def bordered(pixels, border):
+    """`pixels` with one transparent black texel around them when `border` (a Clip texture)."""
+    return np.pad(pixels, ((1, 1), (1, 1), (0, 0))) if border else pixels
+
+
+def float_pixels(pixels, max_size, border=False):
     """Linear float RGBA `pixels` as float32 TexturePixels: colour kept above 1, alpha in [0, 1]."""
     pixels = np.concatenate([np.clip(pixels[:, :, :3], 0.0, HDR_LIMIT), np.clip(pixels[:, :, 3:], 0.0, 1.0)], axis=2)
     pixels = box_downsample(pixels, max_size)
     step = max(1, max(pixels.shape[:2]) // 256)
     mean = tuple(float(c) for c in pixels[::step, ::step].astype(np.float64).mean(axis=(0, 1)))
+    pixels = bordered(pixels, border)
     data = np.ascontiguousarray(pixels, dtype=np.float32)
     return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, "linear", float_texels=True)
 
 
-def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb"):
+def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb", border=False):
     """The image's texels as TexturePixels, or None when it has none (a missing file).
     `encoding` `srgb` sends display values for colour inputs (ANARI UFIXED8_RGBA_SRGB); `linear`
     sends the values Blender shades with, for data inputs (UFIXED8_VEC4: roughness, normals); `hdr`
     (emission from a float image) sends linear floats when the image holds values above 1, else as
-    `srgb`."""
+    `srgb`. `border` (Clip) surrounds the texels with one transparent black texel; `mean` is the
+    image's own."""
     columns, rows = image.size
     channels = image.channels
     if not columns or not rows or not channels:
@@ -131,7 +138,7 @@ def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb"):
     clipped = bool(image.is_float) and bool((pixels[:, :, :3] > 1.0 + 0.5 / 255.0).any())
     if encoding == "hdr":
         if clipped:
-            return float_pixels(pixels, min(max_size, MAX_HDR_TEXTURE_SIZE))
+            return float_pixels(pixels, min(max_size, MAX_HDR_TEXTURE_SIZE), border)
         encoding = "srgb"  # nothing above 1: 8-bit texels carry it, at a quarter of the memory
     # 8-bit sRGB images hold display values; float images (.exr) and non-colour data hold the
     # linear values Blender shades with.
@@ -145,5 +152,6 @@ def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb"):
     sample = pixels[::step, ::step].astype(np.float64)
     rgb = srgb_to_linear(sample[:, :, :3]) if encoding == "srgb" else sample[:, :, :3]
     mean = tuple(float(c) for c in rgb.mean(axis=(0, 1))) + (float(sample[:, :, 3].mean()),)
+    pixels = bordered(pixels, border)
     data = np.ascontiguousarray(np.round(pixels * 255.0).astype(np.uint8))
     return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, encoding, clipped)

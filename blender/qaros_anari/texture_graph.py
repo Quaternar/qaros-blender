@@ -25,7 +25,9 @@ from dataclasses import dataclass
 
 # Blender converts a colour into a value with these weights (linear Rec. 709 luminance).
 LUMINANCE = (0.2126, 0.7152, 0.0722)
-EXTENSIONS = {"REPEAT": "repeat", "EXTEND": "clampToEdge", "MIRROR": "mirrorRepeat", "CLIP": "clampToEdge"}
+# ANARI has no clamp-to-border wrap: Clip is "clip", drawn by SceneMirror as clampToEdge over the
+# image padded with one transparent black texel, UVs mapped onto the inner texels (clip_in_transform).
+EXTENSIONS = {"REPEAT": "repeat", "EXTEND": "clampToEdge", "MIRROR": "mirrorRepeat", "CLIP": "clip"}
 
 # Principled inputs that can take an image: (input key, socket name, pixel encoding, kind).
 # Colours are sent as sRGB bytes, data (values, normals) as linear bytes.
@@ -50,11 +52,20 @@ class TextureReference:
     source: tuple
     uv_map: str = ""
     interpolation: str = "linear"  # ANARI image2D filter: linear or nearest
-    extension: str = "repeat"  # ANARI wrap mode: repeat, clampToEdge or mirrorRepeat
+    extension: str = "repeat"  # ANARI wrap mode: repeat, clampToEdge or mirrorRepeat; or clip (EXTENSIONS)
     encoding: str = "srgb"
     in_transform: tuple | None = None
     out_transform: tuple | None = None
     out_offset: tuple | None = None
+
+    @property
+    def clip(self):
+        return self.extension == "clip"
+
+    @property
+    def pixels_key(self):
+        """Which texels the sampler reads: the image's, per encoding, and padded for Clip."""
+        return self.source, self.encoding, self.clip
 
     def apply(self, texel):
         """The sampler's output for `texel` (linear RGBA): what the input sees for that texel."""
@@ -72,6 +83,19 @@ def rows(column_major):
 
 def column_major(matrix_rows):
     return tuple(float(matrix_rows[r][c]) for c in range(4) for r in range(4))
+
+
+def clip_in_transform(in_transform, size):
+    """A Clip texture's inTransform: `in_transform` (its Mapping, column-major or None), then UV
+    [0, 1] onto the inner texels of its image padded with one border texel a side (`size`: the padded
+    width and height). Outside [0, 1] then reads the transparent border, as Blender's Clip does."""
+    width, height = size
+    pad = ((1.0 - 2.0 / width, 0.0, 0.0, 1.0 / width), (0.0, 1.0 - 2.0 / height, 0.0, 1.0 / height),
+           (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    inner = rows(in_transform) if in_transform else IDENTITY
+    return column_major(tuple(
+        tuple(sum(pad[r][k] * inner[k][c] for k in range(4)) for c in range(4)) for r in range(4)
+    ))
 
 
 class Affine:

@@ -375,8 +375,8 @@ class CaptureTests(unittest.TestCase):
 
     def test_pixels_are_sent_once_and_the_base_colour_is_their_mean(self):
         first = self.snapshot()
-        ((source, encoding),) = first.textures
-        self.assertEqual((source[1], encoding), ("Checker", "srgb"))
+        ((source, encoding, clip),) = first.textures
+        self.assertEqual((source[1], encoding, clip), ("Checker", "srgb", False))
         np.testing.assert_allclose(first.materials["Tex"].base_color, (1.0, 0.0, 0.0), atol=1e-3)
         self.assertFalse(self.snapshot().textures, "pixels sent again")
 
@@ -676,6 +676,77 @@ class TextureSizeTests(unittest.TestCase):
         bpy.context.view_layer.update()
         (pixels,) = [pixels for pixels in self.capture(capture).textures.values() if pixels.float_texels]
         self.assertEqual(pixels.width, 1024)
+
+
+class ClipTests(unittest.TestCase):
+    """Clip: ANARI has no clamp-to-border wrap, so the image gets one transparent black texel around
+    it, is sampled clampToEdge, and UV [0, 1] maps onto its inner texels."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_clip_is_a_bordered_image_of_its_own(self):
+        img = image("Checker")
+        description = materials.material_description(textured_material("Tex", img, extension="CLIP"))
+        texture = description.base_color_texture
+        self.assertEqual((texture.extension, texture.pixels_key), ("clip", (texture.source, "srgb", True)))
+        plain = textures.texture_pixels(img)
+        padded = textures.texture_pixels(img, border=True)
+        self.assertEqual((padded.width, padded.height), (plain.width + 2, plain.height + 2))
+        texels = np.frombuffer(padded.data, dtype=np.uint8).reshape(padded.height, padded.width, 4)
+        self.assertFalse(texels[0].any() or texels[-1].any() or texels[:, 0].any() or texels[:, -1].any())
+        np.testing.assert_array_equal(texels[1:-1, 1:-1].ravel(), np.frombuffer(plain.data, dtype=np.uint8))
+        self.assertEqual(padded.mean, plain.mean, "the border counts in the average")
+
+    def test_a_float_emission_image_gets_its_border_too(self):
+        img = image("Glow", colours=((4.0, 4.0, 4.0, 1.0), (1.0, 1.0, 1.0, 1.0)), float_buffer=True)
+        padded = textures.texture_pixels(img, encoding="hdr", border=True)
+        texels = np.frombuffer(padded.data, dtype=np.float32).reshape(padded.height, padded.width, 4)
+        self.assertEqual((padded.width, padded.height), (10, 6))
+        self.assertFalse(texels[0].any())
+        self.assertEqual(texels[1, 1, 0], 4.0)
+
+    def test_the_in_transform_maps_uv_0_and_1_onto_the_inner_texel_edges(self):
+        from qaros_anari.texture_graph import clip_in_transform, rows
+
+        for mapping in (None, column_major_scale(2.0)):
+            matrix = np.array(rows(clip_in_transform(mapping, (10, 6))))
+            scale = 2.0 if mapping else 1.0
+            with self.subTest(mapping=mapping is not None):
+                np.testing.assert_allclose(matrix @ (0, 0, 0, 1), (1 / 10, 1 / 6, 0, 1))
+                np.testing.assert_allclose(matrix @ (1 / scale, 1 / scale, 0, 1), (9 / 10, 5 / 6, 0, 1))
+
+    def test_the_sampler_clamps_to_the_border_and_follows_a_new_size(self):
+        plane("A", textured_material("Tex", image("Checker"), extension="CLIP"))
+        bpy.context.view_layer.update()
+        device = TextureDevice()
+        mirror = sync.SceneMirror(device)
+        capture = sync.SceneCapture()
+        mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        (sampler,) = device.of_kind("Sampler")
+        parameters = device.objects[sampler]["parameters"]
+        self.assertEqual((parameters["wrapMode1"], parameters["wrapMode2"]), ("clampToEdge", "clampToEdge"))
+        self.assertEqual(device.objects[parameters["image"]]["parameters"]["size"], (10, 6))
+        np.testing.assert_allclose(np.array(rows_of(parameters["inTransform"])) @ (1, 1, 0, 1), (0.9, 5 / 6, 0, 1))
+        capture.set_max_texture_size(4)  # the Texture size preference: the image is sent again, smaller
+        mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), False,
+                                     materials.material_descriptions(bpy.data.materials)))
+        parameters = device.objects[sampler]["parameters"]
+        self.assertEqual(device.objects[parameters["image"]]["parameters"]["size"], (6, 4))
+        np.testing.assert_allclose(np.array(rows_of(parameters["inTransform"])) @ (1, 1, 0, 1), (5 / 6, 3 / 4, 0, 1))
+
+
+def column_major_scale(factor):
+    """A Mapping that scales UVs by `factor`, as the column-major inTransform texture_graph makes."""
+    from qaros_anari.texture_graph import column_major, diagonal
+
+    return column_major(diagonal((factor, factor, 1.0, 1.0)))
+
+
+def rows_of(column_major):
+    from qaros_anari.texture_graph import rows
+
+    return rows(column_major)
 
 
 class MirrorTests(unittest.TestCase):

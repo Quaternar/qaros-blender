@@ -29,6 +29,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
   unlit on VisGL when smooth shaded. Mirrored objects drawn on their own still do; the
   [user guide](docs/user-guide.md#limitations) says so.
 - A glTF import with a normal map no longer warns that its images read different UV maps.
+- An Image Texture with **Clip** extension draws black outside the image, as Blender does,
+  instead of repeating its edge pixels.
 
 ## [0.8.0] - 2026-12-02
 

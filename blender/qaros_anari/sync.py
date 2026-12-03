@@ -25,6 +25,7 @@ from .materials import (
     material_export,
     material_key,
 )
+from .texture_graph import clip_in_transform
 from .shading import WIRE_KEY, WIRE_MATERIAL, Shading, shaded_description, wire_radius
 from .world import image_pixels, image_source, studio_environment, world_environment
 
@@ -631,19 +632,19 @@ class SceneCapture:
         return True
 
     def capture_textures(self, snapshot):
-        """Reads the pixels of every image the snapshot's materials draw, once per image and
-        encoding, and puts those the worker has not had into the snapshot (keyed (source,
-        encoding)). Each textured input's constant becomes what the image gives on average, the
-        fallback of a backend without samplers; an image without pixels (a missing file) leaves the
-        input untextured, with a warning."""
+        """Reads the pixels of every image the snapshot's materials draw, once per image, encoding
+        and Clip padding, and puts those the worker has not had into the snapshot (keyed
+        TextureReference.pixels_key). Each textured input's constant becomes what the image gives on
+        average, the fallback of a backend without samplers; an image without pixels (a missing
+        file) leaves the input untextured, with a warning."""
         for key, description in list(snapshot.materials.items()):
             kept, changes, warnings = [], {}, []
             for name, texture in getattr(description, "textures", ()):
-                identity = (texture.source, texture.encoding)
+                identity = texture.pixels_key
                 if identity not in self.texture_pixels:
                     image = bpy_images().get(texture.source[1])
                     self.texture_pixels[identity] = (
-                        textures.texture_pixels(image, self.max_texture_size, texture.encoding)
+                        textures.texture_pixels(image, self.max_texture_size, texture.encoding, texture.clip)
                         if image is not None else None
                     )
                 pixels = self.texture_pixels[identity]
@@ -802,6 +803,7 @@ class SceneMirror:
         self.groups = {}  # object name -> (group, [surfaces, geometries], triangles), None: no faces
         self.materials = {}  # material key -> material
         self.images = {}  # image source -> device-owned 2D array of its texels
+        self.image_sizes = {}  # image key -> (width, height) of its array, border included
         self.samplers = {}  # TextureReference -> image2D sampler, shared by every material using it
         self.material_parameters = {}  # material key -> names of the parameters last written
         self.repainted = False  # an image's pixels changed: the world needs a commit
@@ -861,20 +863,23 @@ class SceneMirror:
         self.device.commit(handle)
 
     def add_images(self, pixels_by_identity):
-        """A device array per image and encoding ((source, encoding) -> TexturePixels); the pixels
-        are not kept. New pixels for an image the worker has (a repaint) replace its array in
-        every sampler drawing it."""
+        """A device array per image, encoding and Clip padding (TextureReference.pixels_key ->
+        TexturePixels); the pixels are not kept. New pixels for an image the worker has (a repaint,
+        a new Texture size) replace its array in every sampler drawing it."""
         for identity, pixels in pixels_by_identity.items():
             if pixels is None:
                 continue
             array = self.device.array2d(pixels.anari_type, pixels.width, pixels.height, pixels.data, pixels.item_bytes)
             previous = self.images.get(identity)
             self.images[identity] = array
+            self.image_sizes[identity] = (pixels.width, pixels.height)
             if previous is None:
                 continue
             for texture, handle in self.samplers.items():
-                if (texture.source, texture.encoding) == identity:
+                if texture.pixels_key == identity:
                     self.device.set(handle, "image", anari.ARRAY2D, array)
+                    if texture.clip:  # the border's share of the image changes with its size
+                        self.device.set(handle, "inTransform", anari.FLOAT32_MAT4, self.in_transform(texture))
                     self.device.commit(handle)
             self.device.release(previous)
             self.repainted = True
@@ -884,7 +889,7 @@ class SceneMirror:
         None while its image has no pixels here."""
         if texture in self.samplers:
             return self.samplers[texture]
-        image = self.images.get((texture.source, texture.encoding))
+        image = self.images.get(texture.pixels_key)
         if image is None:
             return None
         device = self.device
@@ -892,10 +897,12 @@ class SceneMirror:
         device.set(handle, "image", anari.ARRAY2D, image)
         device.set(handle, "inAttribute", anari.STRING, "attribute0")
         device.set(handle, "filter", anari.STRING, texture.interpolation)
-        device.set(handle, "wrapMode1", anari.STRING, texture.extension)
-        device.set(handle, "wrapMode2", anari.STRING, texture.extension)
-        if texture.in_transform is not None:
-            device.set(handle, "inTransform", anari.FLOAT32_MAT4, texture.in_transform)
+        wrap = "clampToEdge" if texture.clip else texture.extension
+        device.set(handle, "wrapMode1", anari.STRING, wrap)
+        device.set(handle, "wrapMode2", anari.STRING, wrap)
+        in_transform = self.in_transform(texture)
+        if in_transform is not None:
+            device.set(handle, "inTransform", anari.FLOAT32_MAT4, in_transform)
         if texture.out_transform is not None:
             device.set(handle, "outTransform", anari.FLOAT32_MAT4, texture.out_transform)
         if texture.out_offset is not None:
@@ -903,6 +910,13 @@ class SceneMirror:
         device.commit(handle)
         self.samplers[texture] = handle
         return handle
+
+    def in_transform(self, texture):
+        """The sampler's inTransform (column-major, None: identity): the texture's Mapping, and for
+        Clip the step onto its padded image's inner texels."""
+        if not texture.clip:
+            return texture.in_transform
+        return clip_in_transform(texture.in_transform, self.image_sizes[texture.pixels_key])
 
     def resolve_textures(self, parameters, description):
         """`parameters` with each TextureReference replaced by its sampler, or by the input's
@@ -1403,7 +1417,7 @@ class SceneMirror:
             device.release(handle)
         for handle in list(self.samplers.values()) + list(self.images.values()):
             device.release(handle)
-        self.samplers, self.images = {}, {}
+        self.samplers, self.images, self.image_sizes = {}, {}, {}
         self.instances, self.lights, self.materials = [], [], {}
         self.lamps, self.environment, self.environment_description = [], None, None
         self.instance_slots, self.light_parameters = {}, None
