@@ -751,6 +751,17 @@ def streaming_renderer(backend, visrtx_matte=False):
     return "default", {}, None
 
 
+VISGL_NORMAL_MAP = "ANARI_VISGL_NORMAL_MAP"
+
+
+def normal_map_reason(backend, extensions):
+    """Why `backend` draws no normal map although it advertises `normal`, or None. VisGL took the
+    parameter and ignored it until the QAROS build that lists VISGL_NORMAL_MAP."""
+    if backend == "visgl" and VISGL_NORMAL_MAP not in extensions:
+        return "This QAROS draws no normal maps on VisGL; update QAROS or use VisRTX"
+    return None
+
+
 def renderer_material_support(matte_only, support):
     """`support` narrowed to the matte model when `matte_only` gives a reason and the backend has
     one; otherwise unchanged."""
@@ -776,6 +787,7 @@ class SceneMirror:
         # Before publishing the first frame: no target can hold the backend gate yet. Later
         # material updates and panel redraws use this copied metadata, never query the backend.
         self.material_support = renderer_material_support(matte_only, device.material_support())
+        self.material_support.normal_map_reason = normal_map_reason(backend, device.extensions())
         # The World becomes an hdri light only where one can light the scene: OSPRay's SciVis
         # renderer ignores one, and VisGL has one only from the QAROS build on (lighting only,
         # never drawn, so it advertises no `visible`).

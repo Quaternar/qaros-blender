@@ -77,7 +77,8 @@ class RenderedTextureTests(unittest.TestCase):
 
     def render(self):
         device = self.device
-        mirror = sync.SceneMirror(device)
+        # The backend qaros chose, as the add-on passes it: an older VisGL leaves normal maps out.
+        mirror = sync.SceneMirror(device, device.property_string("qar.backend"))
         mirror.configure_renderer(0.05, (0.0, 0.0, 0.0, 0.0))
         capture = sync.SceneCapture(material_support=mirror.material_support)
         mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), True))

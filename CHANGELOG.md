@@ -8,6 +8,11 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Fixed
+
+- A normal map on **VisGL** with a QAROS older than 0.10.0 no longer streams silently without
+  relief: the add-on leaves it out and **Diagnostics** says to update QAROS or choose VisRTX.
+
 ## [0.8.0] - 2026-12-02
 
 ### Added

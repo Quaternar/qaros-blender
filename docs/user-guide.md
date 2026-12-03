@@ -253,7 +253,8 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 | **Emission Color** | image **Color**; **Emission Strength** multiplies it | yes | yes | no | no |
 | **Normal** | image **Color** (Non-Color) → **Normal Map** (Tangent Space) | yes¹ | yes | no | no |
 
-¹ Needs a QAROS whose VisGL draws normal maps; an older one shows the surface without relief.
+¹ Needs QAROS 0.10.0 or newer. With an older QAROS the surface shows without relief, and
+**Diagnostics** says so.
 
 - **Between the image and the input,** these carry over: reroutes, **Separate Color** (RGB), a **Mix** (Mix or Multiply) with a constant factor and a constant other colour, and **Mapping** on the image's **Vector** (tiling, offset, rotation). Anything else (ramps, math, Hue/Saturation, procedural textures) is not followed: the input keeps its constant value, and **Diagnostics** names the node.
 - **UVs:** the map a **UV Map** node names, else the mesh's active render UV map, as Blender does. One UV map per material.
@@ -277,7 +278,7 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 | Editing a Principled node changes nothing | Make sure it feeds **Surface** of the active **Material Output** (target **All**); unconnected nodes are ignored. Set the value directly on the node instead of linking it. |
 | A colour turns into the viewport colour | The input is linked through a node the stream does not follow ([Image textures](#image-textures)); **Diagnostics** names it. Set a constant value, or link the Image Texture more directly. |
 | A textured object shows one flat colour | Use **Material Preview** or **Rendered** shading (Solid shows images only with **Color: Texture**), check the image file is found, and that the mesh has a UV map. |
-| A normal map shows no relief | Normal maps show on **VisGL** and **VisRTX**; on VisGL only with a QAROS whose VisGL draws them. Choose one under **Renderer**, and check the **Normal Map** node is in Tangent Space. |
+| A normal map shows no relief | Normal maps show on **VisGL** and **VisRTX**; on VisGL only with QAROS 0.10.0 or newer (**Diagnostics** says when QAROS is too old). Choose one under **Renderer**, and check the **Normal Map** node is in Tangent Space. |
 | Alpha stays opaque | **Diagnostics** says **Backend lacks alpha blending** (Helide). Use VisGL or OSPRay. |
 | Part of the scene is missing | It lies outside the app volume or beyond **Far**. Move or scale the volume, or change **Scale** or **Far**. |
 | The scene is tiny or huge | The app volume kept the scale it had from earlier. Stream into a new **App volume** name after setting **Scale** (room metres per Blender unit). |

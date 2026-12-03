@@ -11,6 +11,7 @@ VOID_POINTER = 102
 BOOL = 103
 STRING_LIST = 150
 PARAMETER_LIST = 152
+DEVICE = 501
 ARRAY1D = 504
 ARRAY2D = 505
 CAMERA = 507
@@ -137,6 +138,8 @@ class MaterialSupport:
         self.matte = matte
         # Whether the device has an image2D sampler taking a 2D array: Device.material_support.
         self.image_samplers = image_samplers
+        # Why an advertised `normal` sampler draws nothing on this backend (an older VisGL), or None.
+        self.normal_map_reason = None
 
     def supports(self, name, data_type):
         return (name, data_type) in self.parameters
@@ -255,6 +258,10 @@ class Device:
 
     def object_subtypes(self, object_type):
         return _strings(self.api.anariGetObjectSubtypes(self.handle, object_type))
+
+    def extensions(self):
+        """The device's extension names (`ANARI_KHR_...`); qaros lists its backend's."""
+        return _strings(self.api.anariGetObjectInfo(self.handle, DEVICE, b"default", b"extension", STRING_LIST))
 
     def object_parameters(self, object_type, subtype):
         pointer = self.api.anariGetObjectInfo(
