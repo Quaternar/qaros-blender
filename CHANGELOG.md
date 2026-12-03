@@ -22,6 +22,10 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 - **Texture size** preference (1024, 2048 or 4096; 4096 as before): the longest side image
   textures are averaged down to, to save graphics memory with many large images. A change applies
   at once, also while streaming.
+- More nodes between an image and its input carry over: **Invert**, **Bright/Contrast**, **Mix**
+  in Add, Subtract and Screen, **Math** Add, Subtract, Multiply, Divide and Multiply Add with
+  constants, and **Clamp**, each where it does not cut the image's values. A Math result into a
+  colour input is drawn grey, as in Blender.
 
 ### Fixed
 

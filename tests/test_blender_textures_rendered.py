@@ -133,6 +133,27 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertGreater(left[0], left[2] + 20)
         self.assertGreater(right[2], right[0] + 20)
 
+    def test_an_inverted_image_renders_as_the_inverse_image(self):
+        """Invert between image and Base Color (the sampler's output transform) renders as an image
+        holding the inverted colours."""
+        def inverted(tree, shader):
+            node = image_node(tree, halves("Halves", (1, 0, 0, 1), (0, 0, 1, 1)))
+            invert = tree.nodes.new("ShaderNodeInvert")
+            tree.links.new(node.outputs["Color"], invert.inputs["Color"])
+            tree.links.new(invert.outputs["Color"], shader.inputs["Base Color"])
+
+        def baked(tree, shader):
+            node = image_node(tree, halves("Baked", (0, 1, 1, 1), (1, 1, 0, 1)))
+            tree.links.new(node.outputs["Color"], shader.inputs["Base Color"])
+        self.scene(inverted)
+        chain = self.render()
+        self.scene(baked)
+        image = self.render()
+        for half in (self.left, self.right):
+            np.testing.assert_allclose(half(chain)[:, :, :3].mean(axis=(0, 1)), half(image)[:, :, :3].mean(axis=(0, 1)),
+                                       atol=3)
+        self.assertGreater(self.left(chain)[:, :, 1].mean(), self.left(chain)[:, :, 0].mean() + 20)  # cyan
+
     def test_clip_draws_black_outside_the_image(self):
         """U scaled by 2: the plane's right half reads outside the image. Clip draws it black, as
         Blender does; Extend repeats the image's edge there."""

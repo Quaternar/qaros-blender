@@ -256,7 +256,13 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 
 ¹ Needs a QAROS whose VisGL draws normal maps; an older one shows the surface without relief.
 
-- **Between the image and the input,** these carry over: reroutes, **Separate Color** (RGB), a **Mix** (Mix or Multiply) with a constant factor and a constant other colour, and **Mapping** on the image's **Vector** (tiling, offset, rotation). Anything else (ramps, math, Hue/Saturation, procedural textures) is not followed: the input keeps its constant value, and **Diagnostics** names the node.
+- **Between the image and the input,** these carry over:
+  - reroutes, **Separate Color** (RGB), and **Mapping** on the image's **Vector** (tiling, offset, rotation);
+  - a **Mix** (Mix, Multiply, Add, Subtract or Screen) with a constant factor and a constant other colour;
+  - **Invert** and **Bright/Contrast** with constant settings;
+  - **Math** Add, Subtract, Multiply, Divide or Multiply Add with constants, and **Clamp**.
+
+  With **Clamp** (the node, or the option on Mix and Math) or a Bright/Contrast that would cut the image's values at 0 or 1, the node is not followed. Anything else (ramps, Hue/Saturation, other Math, two images mixed, procedural textures, node groups) is not followed either: the input keeps its constant value, and **Diagnostics** names the node.
 - **UVs:** the map a **UV Map** node names, else the mesh's active render UV map, as Blender does. One UV map per material.
 - **Closest** interpolation and the **Extend**, **Mirror** and **Clip** extensions carry over. **Cubic** and **Smart** are drawn as **Linear**: renderers offer no smoother filter. **Clip** draws transparent black outside the image, as Blender does; the image is sent once more for it, with a one-pixel border.
 - **Image kinds:**

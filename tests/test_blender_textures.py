@@ -291,6 +291,175 @@ class GraphTests(unittest.TestCase):
         self.assertFalse(shaded.is_principled)
 
 
+TEXELS = [(0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0), (0.1, 0.6, 0.3, 1.0), (0.9, 0.25, 0.7, 0.5)]
+
+
+def mix_node(material, blend_type, factor, other, image_in="A", clamp=False):
+    """A Mix (Color) of the Tex image with the constant colour `other`; returns its Result socket."""
+    mix = node(material, "ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.blend_type = blend_type
+    mix.clamp_result = clamp
+    by_id = {s.identifier: s for s in mix.inputs}
+    by_id["Factor_Float"].default_value = factor
+    by_id["B_Color" if image_in == "A" else "A_Color"].default_value = (*other, 1.0)
+    link(material, image_node(material).outputs["Color"], by_id[f"{image_in}_Color"])
+    return next(s for s in mix.outputs if s.identifier == "Result_Color")
+
+
+def math_node(material, operation, inputs, clamp=False):
+    """A Math node; `inputs` holds constants, or an output socket to link."""
+    math_node = node(material, "ShaderNodeMath")
+    math_node.operation = operation
+    math_node.use_clamp = clamp
+    for socket, value in zip(math_node.inputs, inputs):
+        if isinstance(value, float):
+            socket.default_value = value
+        else:
+            link(material, value, socket)
+    return math_node.outputs["Value"]
+
+
+class NodeChainTests(unittest.TestCase):
+    """Nodes between the image and the input that stay affine on its texels, checked against Blender's
+    own formulas (its GPU and SVM node code); anything that clips the image's values is not followed."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.material = textured_material("Tex", image("Checker"))
+
+    def into(self, output, socket_name):
+        link(self.material, output, shader(self.material).inputs[socket_name])
+        return materials.material_description(self.material)
+
+    def assert_colour(self, description, blender, key="base_color"):
+        texture = description.texture(key)
+        self.assertIsNotNone(texture, description.warnings)
+        self.assertFalse(description.warnings, description.warnings)
+        for texel in TEXELS:
+            np.testing.assert_allclose(texture.apply(texel)[:3], blender(np.array(texel[:3])), atol=1e-6,
+                                       err_msg=str(texel))
+
+    def assert_value(self, description, key, blender):
+        texture = description.texture(key)
+        self.assertIsNotNone(texture, description.warnings)
+        self.assertFalse(description.warnings, description.warnings)
+        for texel in TEXELS:
+            self.assertAlmostEqual(texture.apply(texel)[0], blender(np.array(texel[:3])), places=6, msg=str(texel))
+
+    def assert_not_followed(self, description, socket_name, reason):
+        key = {"Base Color": "base_color", "Roughness": "roughness"}[socket_name]
+        self.assertIsNone(description.texture(key))
+        self.assertIn(f"{socket_name} is linked; {reason}; using its constant value.", description.warnings)
+
+    def test_mix_add_subtract_and_screen_with_a_constant(self):
+        f, b = 0.4, np.array((0.2, 0.5, 0.9))
+        blender = {  # result of (A, B) by factor f
+            "ADD": lambda a, b: a + f * b,
+            "SUBTRACT": lambda a, b: a - f * b,
+            "SCREEN": lambda a, b: 1.0 - (1.0 - f + f * (1.0 - b)) * (1.0 - a),
+        }
+        for blend_type, formula in blender.items():
+            for image_in in ("A", "B"):
+                with self.subTest(blend_type=blend_type, image_in=image_in):
+                    self.setUp()
+                    description = self.into(mix_node(self.material, blend_type, f, b, image_in), "Base Color")
+                    if image_in == "A":
+                        self.assert_colour(description, lambda c: formula(c, b))
+                    else:
+                        self.assert_colour(description, lambda c: formula(b, c))
+
+    def test_a_mix_that_clamps_is_followed_only_where_it_clips_nothing(self):
+        description = self.into(mix_node(self.material, "MIX", 0.5, (0.2, 0.4, 0.6), clamp=True), "Base Color")
+        self.assert_colour(description, lambda c: 0.5 * c + 0.5 * np.array((0.2, 0.4, 0.6)))
+        self.setUp()
+        description = self.into(mix_node(self.material, "ADD", 0.5, (0.2, 0.4, 0.6), clamp=True), "Base Color")
+        self.assert_not_followed(description, "Base Color", "a Mix that clips the image's values")
+
+    def test_invert(self):
+        for factor in (1.0, 0.3):
+            with self.subTest(factor=factor):
+                self.setUp()
+                invert = node(self.material, "ShaderNodeInvert")
+                invert.inputs["Fac"].default_value = factor
+                link(self.material, image_node(self.material).outputs["Color"], invert.inputs["Color"])
+                description = self.into(invert.outputs["Color"], "Base Color")
+                self.assert_colour(description, lambda c: (1 - factor) * c + factor * (1 - c))
+
+    def bright_contrast(self, bright, contrast):
+        node_ = node(self.material, "ShaderNodeBrightContrast")
+        node_.inputs["Bright"].default_value = bright
+        node_.inputs["Contrast"].default_value = contrast
+        link(self.material, image_node(self.material).outputs["Color"], node_.inputs["Color"])
+        return self.into(node_.outputs["Color"], "Base Color")
+
+    def test_bright_contrast_that_keeps_colours_above_0(self):
+        bright, contrast = 0.2, 0.3
+        self.assert_colour(self.bright_contrast(bright, contrast),
+                           lambda c: np.maximum(0.0, (1 + contrast) * c + bright - contrast / 2))
+
+    def test_bright_contrast_that_clips_dark_colours_is_not_followed(self):
+        self.assert_not_followed(self.bright_contrast(0.0, 0.4), "Base Color",
+                                 "a Brightness/Contrast that clips the image's values")
+
+    def green_into_math(self):
+        separate = node(self.material, "ShaderNodeSeparateColor")
+        link(self.material, image_node(self.material).outputs["Color"], separate.inputs["Color"])
+        return separate.outputs["Green"]
+
+    def test_math_with_constants_on_a_value(self):
+        cases = (
+            ("ADD", (None, 0.2), lambda g: g + 0.2),
+            ("ADD", (0.2, None), lambda g: 0.2 + g),
+            ("SUBTRACT", (None, 0.1), lambda g: g - 0.1),
+            ("SUBTRACT", (1.0, None), lambda g: 1.0 - g),
+            ("MULTIPLY", (0.5, None), lambda g: 0.5 * g),
+            ("DIVIDE", (None, 4.0), lambda g: g / 4.0),
+            ("DIVIDE", (None, 0.0), lambda g: 0.0),  # Blender's safe division
+            ("MULTIPLY_ADD", (None, 0.5, 0.25), lambda g: g * 0.5 + 0.25),
+            ("MULTIPLY_ADD", (0.5, None, 0.25), lambda g: 0.5 * g + 0.25),
+            ("MULTIPLY_ADD", (0.5, 0.4, None), lambda g: 0.2 + g),
+        )
+        for operation, inputs, blender in cases:
+            with self.subTest(operation=operation, inputs=inputs):
+                self.setUp()
+                green = self.green_into_math()
+                output = math_node(self.material, operation, [green if v is None else v for v in inputs])
+                self.assert_value(self.into(output, "Roughness"), "roughness", lambda c: blender(c[1]))
+
+    def test_chained_math_and_a_clamp_that_clips_nothing(self):
+        scaled = math_node(self.material, "MULTIPLY", [self.green_into_math(), 0.5], clamp=True)
+        shifted = math_node(self.material, "ADD", [scaled, 0.2])
+        clamp = node(self.material, "ShaderNodeClamp")
+        link(self.material, shifted, clamp.inputs["Value"])
+        self.assert_value(self.into(clamp.outputs["Result"], "Roughness"), "roughness", lambda c: 0.5 * c[1] + 0.2)
+
+    def test_math_and_clamp_that_clip_are_not_followed(self):
+        doubled = math_node(self.material, "MULTIPLY", [self.green_into_math(), 2.0], clamp=True)
+        self.assert_not_followed(self.into(doubled, "Roughness"), "Roughness", "a Math that clips the image's values")
+        self.setUp()
+        clamp = node(self.material, "ShaderNodeClamp")
+        clamp.inputs["Min"].default_value = 0.2
+        link(self.material, self.green_into_math(), clamp.inputs["Value"])
+        self.assert_not_followed(self.into(clamp.outputs["Result"], "Roughness"), "Roughness",
+                                 "a Clamp that clips the image's values")
+
+    def test_math_that_is_not_affine_is_named(self):
+        power = math_node(self.material, "POWER", [self.green_into_math(), 2.0])
+        self.assert_not_followed(self.into(power, "Roughness"), "Roughness", "a Math Power")
+
+    def test_a_value_into_a_colour_is_grey(self):
+        output = math_node(self.material, "MULTIPLY", [self.green_into_math(), 0.5])
+        self.assert_colour(self.into(output, "Base Color"), lambda c: np.repeat(0.5 * c[1], 3))
+        self.assertEqual(self.into(output, "Base Color").base_color_texture.apply((0.0, 0.0, 0.0, 0.0))[3], 1.0)
+
+    def test_a_colour_node_into_a_value_is_its_luminance(self):
+        invert = node(self.material, "ShaderNodeInvert")
+        link(self.material, image_node(self.material).outputs["Color"], invert.inputs["Color"])
+        self.assert_value(self.into(invert.outputs["Color"], "Roughness"), "roughness",
+                          lambda c: float(np.dot(1 - c, (0.2126, 0.7152, 0.0722))))
+
+
 class PixelTests(unittest.TestCase):
     def setUp(self):
         bpy.ops.wm.read_factory_settings(use_empty=True)

@@ -19,6 +19,7 @@ reads are the ones that fit that form exactly:
 Anything else (ramps, math, procedural textures, a linked factor) is not evaluated: the input keeps
 its constant fallback and the reason is reported."""
 from dataclasses import dataclass
+import math
 
 # mathutils is imported where it is used: the plain values here are also read outside Blender
 # (shading.py's unit tests import materials, which imports this module).
@@ -174,7 +175,108 @@ def mix_affine(node, from_image_is_a, other):
         if from_image_is_a:
             return Affine(diagonal((1 - f + f * c[0], 1 - f + f * c[1], 1 - f + f * c[2], 1.0)))
         return Affine(diagonal((f * c[0], f * c[1], f * c[2], 1.0)), ((1 - f) * c[0], (1 - f) * c[1], (1 - f) * c[2], 0.0))
+    # Blender: Add a + f b, Subtract a - f b, Screen 1 - (1 - f + f (1 - b)) (1 - a).
+    if node.blend_type == "ADD":
+        if from_image_is_a:
+            return Affine(IDENTITY, (f * c[0], f * c[1], f * c[2], 0.0))
+        return Affine(diagonal((f, f, f, 1.0)), (c[0], c[1], c[2], 0.0))
+    if node.blend_type == "SUBTRACT":
+        if from_image_is_a:
+            return Affine(IDENTITY, (-f * c[0], -f * c[1], -f * c[2], 0.0))
+        return Affine(diagonal((-f, -f, -f, 1.0)), (c[0], c[1], c[2], 0.0))
+    if node.blend_type == "SCREEN":
+        if from_image_is_a:  # f b + (1 - f b) a
+            return Affine(diagonal((1 - f * c[0], 1 - f * c[1], 1 - f * c[2], 1.0)), (f * c[0], f * c[1], f * c[2], 0.0))
+        return Affine(diagonal((f * (1 - c[0]), f * (1 - c[1]), f * (1 - c[2]), 1.0)), (c[0], c[1], c[2], 0.0))  # a + f (1 - a) b
     raise Unsupported(f"a Mix in {node.blend_type.title()} mode")
+
+
+def clamps_result(node):
+    """Whether a Mix (Clamp Result) or legacy MixRGB (Clamp) clips its result to [0, 1]."""
+    return bool(getattr(node, "clamp_result", False) or getattr(node, "use_clamp", False))
+
+
+def value_range(affine, row=0):
+    """(lowest, highest) of `affine`'s `row` over texels in [0, 1]: where an 8-bit image can take it."""
+    weights = affine.matrix[row]
+    return (affine.offset[row] + sum(min(0.0, w) for w in weights),
+            affine.offset[row] + sum(max(0.0, w) for w in weights))
+
+
+def within(affine, low, high, rows=(0, 1, 2)):
+    """Whether every texel in [0, 1] stays in [low, high] on `rows`: a clip there changes nothing."""
+    epsilon = 1e-6
+    return all(low - epsilon <= value_range(affine, r)[0] and value_range(affine, r)[1] <= high + epsilon
+               for r in rows)
+
+
+def unclipped(affine, node, low=0.0, high=1.0, rows=(0, 1, 2)):
+    """`affine`, unless `node` clips it somewhere an image can reach: that is not affine."""
+    if not within(affine, low, high, rows):
+        raise Unsupported(f"a {node.bl_label} that clips the image's values")
+    return affine
+
+
+def constant_value(socket, node):
+    if socket.is_linked:
+        raise Unsupported(f"a {node.bl_label} with a linked {socket.name}")
+    return float(socket.default_value)
+
+
+def invert_affine(node):
+    """Blender's Invert: mix(c, 1 - c, Fac) on RGB, alpha kept."""
+    f = constant_value(node.inputs["Fac"], node)
+    return Affine(diagonal((1 - 2 * f, 1 - 2 * f, 1 - 2 * f, 1.0)), (f, f, f, 0.0))
+
+
+def bright_contrast_affine(node):
+    """Blender's Bright/Contrast: max(0, (1 + contrast) c + bright - contrast / 2) on RGB."""
+    bright = constant_value(node.inputs["Bright"], node)
+    contrast = constant_value(node.inputs["Contrast"], node)
+    a = 1.0 + contrast
+    return Affine(diagonal((a, a, a, 1.0)), (bright - contrast * 0.5,) * 3 + (0.0,))
+
+
+def scalar(k, c=0.0):
+    """x -> k x + c on every channel: a value chain keeps all its rows alike (row_affine)."""
+    return Affine(diagonal((k, k, k, k)), (c, c, c, c))
+
+
+def math_affine(node, index):
+    """The Math node as x -> k x + c, x its input `index` (the one linked); the others constants."""
+    values = [constant_value(socket, node) if i != index else None for i, socket in enumerate(node.inputs)]
+    operation = node.operation
+    a, b, c = (values + [None, None, None])[:3]
+    if operation == "ADD":
+        return scalar(1.0, b if index == 0 else a)
+    if operation == "SUBTRACT":
+        return scalar(1.0, -b) if index == 0 else scalar(-1.0, a)
+    if operation == "MULTIPLY":
+        return scalar(b if index == 0 else a)
+    if operation == "DIVIDE" and index == 0:
+        return scalar(0.0 if b == 0.0 else 1.0 / b)  # Blender divides by 0 as 0
+    if operation == "MULTIPLY_ADD":  # a b + c
+        if index == 2:
+            return scalar(1.0, a * b)
+        return scalar(b if index == 0 else a, c)
+    raise Unsupported(f"a Math {operation.replace('_', ' ').title()}")
+
+
+def linked_index(node, count):
+    """Index of the one linked input among the first `count`, else Unsupported."""
+    linked = [i for i, socket in enumerate(node.inputs[:count]) if socket.is_linked]
+    if len(linked) != 1:
+        raise Unsupported(f"a {node.bl_label} with {'no' if not linked else 'several'} linked inputs")
+    return linked[0]
+
+
+MATH_INPUTS = {"MULTIPLY_ADD": 3}
+
+
+def grey(value):
+    """A value chain's Affine as a colour, as Blender turns a value into one: (v, v, v, 1)."""
+    row = value.matrix[0]
+    return Affine((row, row, row, (0.0, 0.0, 0.0, 0.0)), (value.offset[0],) * 3 + (1.0,))
 
 
 def mix_inputs(node):
@@ -202,13 +304,29 @@ def colour_chain(socket):
         a, b = pair
         if a is not None and a.is_linked and not (b is not None and b.is_linked):
             inner = colour_chain(a)
-            return None if inner is None else (inner[0], inner[1], mix_affine(node, True, constant_colour(b)).after(inner[2]))
-        if b is not None and b.is_linked and not (a is not None and a.is_linked):
+            outer = None if inner is None else mix_affine(node, True, constant_colour(b))
+        elif b is not None and b.is_linked and not (a is not None and a.is_linked):
             inner = colour_chain(b)
-            return None if inner is None else (inner[0], inner[1], mix_affine(node, False, constant_colour(a)).after(inner[2]))
-        if (a is not None and a.is_linked) and (b is not None and b.is_linked):
+            outer = None if inner is None else mix_affine(node, False, constant_colour(a))
+        elif (a is not None and a.is_linked) and (b is not None and b.is_linked):
             raise Unsupported("a Mix of two linked colours")
-        raise Unsupported("a Mix with no image")
+        else:
+            raise Unsupported("a Mix with no image")
+        if inner is None:
+            return None
+        affine = outer.after(inner[2])
+        return inner[0], inner[1], unclipped(affine, node) if clamps_result(node) else affine
+    if node.type in ("INVERT", "BRIGHTCONTRAST"):
+        inner = colour_chain(node.inputs["Color"])
+        if inner is None:
+            return None
+        if node.type == "INVERT":
+            return inner[0], inner[1], invert_affine(node).after(inner[2])
+        # Blender clips Bright/Contrast at 0: followed only where no image value reaches below it.
+        return inner[0], inner[1], unclipped(bright_contrast_affine(node).after(inner[2]), node, high=math.inf)
+    if node.type in VALUE_NODES:
+        inner = value_chain(socket)
+        return None if inner is None else (inner[0], inner[1], grey(inner[2]))
     raise Unsupported(f"{node.bl_label} is not evaluated")
 
 
@@ -235,10 +353,31 @@ def value_chain(socket):
     if node.type == "TEX_IMAGE":
         weights = (0.0, 0.0, 0.0, 1.0) if output.name == "Alpha" else (*LUMINANCE, 0.0)
         return node, output, row_affine(weights)
-    if mix_inputs(node) is not None:
+    if node.type == "MATH":
+        index = linked_index(node, MATH_INPUTS.get(node.operation, 2))
+        inner = value_chain(node.inputs[index])
+        if inner is None:
+            return None
+        affine = math_affine(node, index).after(inner[2])
+        return inner[0], inner[1], unclipped(affine, node, rows=(0,)) if node.use_clamp else affine
+    if node.type == "CLAMP":
+        if node.inputs["Min"].is_linked or node.inputs["Max"].is_linked or not node.inputs["Value"].is_linked:
+            raise Unsupported("a Clamp with a linked Min or Max")
+        inner = value_chain(node.inputs["Value"])
+        if inner is None:
+            return None
+        low, high = node.inputs["Min"].default_value, node.inputs["Max"].default_value
+        if node.clamp_type == "RANGE" and low > high:
+            low, high = high, low
+        return inner[0], inner[1], unclipped(inner[2], node, low, high, rows=(0,))
+    if mix_inputs(node) is not None or node.type in ("INVERT", "BRIGHTCONTRAST"):
         inner = colour_chain(socket)
         return None if inner is None else (inner[0], inner[1], row_affine((*LUMINANCE, 0.0)).after(inner[2]))
     raise Unsupported(f"{node.bl_label} is not evaluated")
+
+
+# Nodes that give a value: in a colour chain, their value becomes grey.
+VALUE_NODES = ("MATH", "CLAMP", "SEPARATE_COLOR", "SEPRGB")
 
 
 def normal_chain(socket, warnings):
