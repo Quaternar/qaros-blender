@@ -13,7 +13,7 @@ import time
 import bpy
 from bpy.app.handlers import persistent
 
-from . import anari, blender_panels, blender_support, shading, targets, usd_import
+from . import anari, blender_panels, blender_support, shading, targets, textures, usd_import
 from .hub_launch import (
     AutoStartOnce,
     StopRequestWatcher,
@@ -108,6 +108,8 @@ VISRTX_MATTE = "matte"
 # qar.renderRate: frames per second per user, in [RENDER_RATE_MIN, RENDER_RATE_MAX]; the device's
 # own default is RENDER_RATE_DEFAULT.
 RENDER_RATE_DEFAULT = 30
+# Texture size preference choices: the longest side an image is sent at.
+TEXTURE_SIZES = (1024, 2048, 4096)
 RENDER_RATE_MIN = 1
 RENDER_RATE_MAX = 120
 
@@ -175,6 +177,17 @@ class Preferences(bpy.types.AddonPreferences):
         ),
         default=VISRTX_PHYSICAL,
     )
+    max_texture_size: bpy.props.EnumProperty(
+        name="Texture size",
+        description=(
+            "Longest side, in pixels, an image texture is averaged down to before it is sent to the "
+            "renderer. Smaller saves GPU memory with many large images. Applies at once, also while streaming"
+        ),
+        items=tuple((str(size), str(size), f"At most {size} pixels a side", index)
+                    for index, size in enumerate(TEXTURE_SIZES)),
+        default=str(textures.MAX_TEXTURE_SIZE),
+        update=lambda prefs, context: STREAMER.apply_max_texture_size(int(prefs.max_texture_size)),
+    )
     tool: bpy.props.EnumProperty(
         name="Tool",
         description=(
@@ -210,6 +223,7 @@ class Preferences(bpy.types.AddonPreferences):
         row.prop(self, "far")
         layout.prop(self, "ambient")
         layout.prop(self, "visrtx_materials")
+        layout.prop(self, "max_texture_size")
         layout.prop(self, "tool")
         self.draw_controls_panel(layout.box())
 
@@ -717,6 +731,7 @@ class Streamer:
             log("material model does not advertise alpha blending")
         self.mirror.configure_renderer(prefs.ambient, (0.0, 0.0, 0.0, 0.0))
         self.capture = SceneCapture(lambda warning: log(warning), support)
+        self.capture.max_texture_size = int(prefs.max_texture_size)
         self.capture.shading = wanted_shading()
         log(f"shading: {shading.LABELS[self.capture.shading.mode]}")
         self.scene_name = context.scene.name
@@ -741,6 +756,17 @@ class Streamer:
         self.device.set(self.device.handle, "qar.renderRate", anari.FLOAT32, float(rate))
         self.device.commit()
         log(f"render rate {rate} frames per second per user")
+
+    def apply_max_texture_size(self, size):
+        """Hands a changed Texture size preference to the running stream: every image is read and
+        sent again at it, as a repaint is."""
+        if not self.running or self.stopping or self.capture is None:
+            return
+        if not self.capture.set_max_texture_size(size):
+            return
+        log(f"texture size: at most {size} pixels a side")
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        self.worker.submit(self.capture.capture(depsgraph, (), False, material_descriptions(bpy.data.materials)))
 
     def apply_targets(self, choice):
         """Hands a changed Streams to choice to the running device: its next commit stops the

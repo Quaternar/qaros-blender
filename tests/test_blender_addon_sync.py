@@ -1852,6 +1852,37 @@ class SceneSyncTests(unittest.TestCase):
         later = [text for severity, text in self.messages[self.message_start:] if severity == "warning"]
         self.assertEqual(len(later), count)
 
+    def test_a_changed_texture_size_sends_the_images_again_at_it(self):
+        """Texture size preference while streaming: the Cube's image is read again at the new size
+        and replaces the array its sampler draws."""
+        img = bpy.data.images.new("Big", 2048, 16, alpha=True)
+        material = bpy.data.materials.new("Tex")
+        blender_support.enable_nodes(material)
+        texture = material.node_tree.nodes.new("ShaderNodeTexImage")
+        texture.image = img
+        material.node_tree.links.new(texture.outputs["Color"], material.node_tree.nodes["Principled BSDF"].inputs["Base Color"])
+        bpy.data.objects["Cube"].data.materials.clear()
+        bpy.data.objects["Cube"].data.materials.append(material)
+        sent = []
+        add_images = self.mirror.add_images
+
+        def recording(pixels_by_identity):
+            sent.extend((pixels.width, pixels.height) for pixels in pixels_by_identity.values() if pixels)
+            add_images(pixels_by_identity)
+
+        with patch.object(self.mirror, "add_images", recording):
+            self.settle()
+            self.assertEqual(sent, [(2048, 16)])
+            (identity,) = self.mirror.images
+            before = self.mirror.images[identity]
+            qaros_anari.STREAMER.apply_max_texture_size(1024)
+            self.settle()
+            self.assertEqual(sent, [(2048, 16), (1024, 8)])
+            self.assertNotEqual(self.mirror.images[identity], before, "the old array is still drawn")
+            qaros_anari.STREAMER.apply_max_texture_size(1024)
+            self.settle()
+            self.assertEqual(len(sent), 2, "an unchanged size sends the images again")
+
     def test_render_scale_preference_maps_to_a_valid_parameter(self):
         self.assertEqual(qaros_anari.render_scale_parameter(0.0), 0.0)
         self.assertEqual(qaros_anari.render_scale_parameter(0.1), qaros_anari.RENDER_SCALE_MIN)
@@ -1862,7 +1893,7 @@ class SceneSyncTests(unittest.TestCase):
         self.tearDown()
         preferences = SimpleNamespace(anari_folder=FOLDER, backend="", max_users=2, render_rate=30,
                                       app_scale=0.25, render_scale=0.0, near=0.1, far=100.0,
-                                      ambient=0.3, visrtx_materials="physical")
+                                      ambient=0.3, visrtx_materials="physical", max_texture_size="4096")
         native_set = anari.Device.set
 
         def offline_set(device, obj, name, data_type, value):

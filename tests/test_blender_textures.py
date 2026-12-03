@@ -638,6 +638,46 @@ class HdrEmissionTests(unittest.TestCase):
         self.assertEqual(device.objects[material]["types"]["emissive"], anari.SAMPLER)
 
 
+class TextureSizeTests(unittest.TestCase):
+    """The Texture size preference (SceneCapture.max_texture_size): images are averaged down to it,
+    and a change sends every image again at the new size."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        plane("A", textured_material("Tex", image("Big", size=(2048, 16))))
+        bpy.context.view_layer.update()
+
+    def capture(self, capture):
+        return capture.capture(bpy.context.evaluated_depsgraph_get(), (), True,
+                               materials.material_descriptions(bpy.data.materials))
+
+    def test_images_are_averaged_down_to_the_texture_size(self):
+        capture = sync.SceneCapture()
+        capture.max_texture_size = 1024
+        (pixels,) = self.capture(capture).textures.values()
+        self.assertEqual((pixels.width, pixels.height), (1024, 8))
+
+    def test_a_changed_texture_size_sends_every_image_again(self):
+        capture = sync.SceneCapture()
+        (full,) = self.capture(capture).textures.values()
+        self.assertEqual(full.width, 2048)
+        self.assertFalse(self.capture(capture).textures, "an unchanged image is sent again")
+        self.assertTrue(capture.set_max_texture_size(1024))
+        (smaller,) = self.capture(capture).textures.values()
+        self.assertEqual(smaller.width, 1024)
+        self.assertFalse(capture.set_max_texture_size(1024), "the same size counts as a change")
+
+    def test_the_texture_size_also_bounds_float_emission_images(self):
+        capture = sync.SceneCapture()
+        capture.max_texture_size = 1024
+        bpy.data.objects["A"].data.materials[0] = emission_material(
+            "Glow", image("Glow", size=(2048, 16), colours=((4.0, 4.0, 4.0, 1.0), (0.0, 0.0, 0.0, 1.0)),
+                          float_buffer=True))
+        bpy.context.view_layer.update()
+        (pixels,) = [pixels for pixels in self.capture(capture).textures.values() if pixels.float_texels]
+        self.assertEqual(pixels.width, 1024)
+
+
 class MirrorTests(unittest.TestCase):
     def setUp(self):
         bpy.ops.wm.read_factory_settings(use_empty=True)

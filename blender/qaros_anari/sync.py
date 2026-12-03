@@ -543,6 +543,7 @@ class SceneCapture:
         self.wire_radius = None
         self.texture_pixels = {}  # image source -> TexturePixels (None: no pixels), read once
         self.sent_textures = set()  # image sources whose pixels the worker has had
+        self.max_texture_size = textures.MAX_TEXTURE_SIZE  # Texture size preference: longer side, texels
 
     def capture(self, depsgraph, dirty_objects, full, materials=None):
         """`dirty_objects`: names whose evaluated geometry may have changed. `materials`: plain
@@ -619,6 +620,16 @@ class SceneCapture:
             del self.texture_pixels[identity]
             self.sent_textures.discard(identity)
 
+    def set_max_texture_size(self, size):
+        """A changed Texture size preference: every image is read and sent again at it with the next
+        capture that carries its materials (as a repaint). False when `size` is the current one."""
+        if size == self.max_texture_size:
+            return False
+        self.max_texture_size = size
+        self.texture_pixels.clear()
+        self.sent_textures.clear()
+        return True
+
     def capture_textures(self, snapshot):
         """Reads the pixels of every image the snapshot's materials draw, once per image and
         encoding, and puts those the worker has not had into the snapshot (keyed (source,
@@ -632,7 +643,8 @@ class SceneCapture:
                 if identity not in self.texture_pixels:
                     image = bpy_images().get(texture.source[1])
                     self.texture_pixels[identity] = (
-                        textures.texture_pixels(image, encoding=texture.encoding) if image is not None else None
+                        textures.texture_pixels(image, self.max_texture_size, texture.encoding)
+                        if image is not None else None
                     )
                 pixels = self.texture_pixels[identity]
                 if pixels is None:

@@ -19,6 +19,9 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
   a side; on other inputs, values above 1 are still drawn at 1.
 - A **Normal Map** node's **Strength** carries over: a value other than 1 bends the relief as in
   Blender, instead of being drawn at 1. A linked Strength is still drawn at 1, with a note.
+- **Texture size** preference (1024, 2048 or 4096; 4096 as before): the longest side image
+  textures are averaged down to, to save graphics memory with many large images. A change applies
+  at once, also while streaming.
 
 ### Fixed
 
