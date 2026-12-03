@@ -23,6 +23,10 @@ class MaterialDescription:
     # Each textured input's constant then holds what the image gives on average, once its pixels
     # are read (SceneCapture): what a backend without image samplers draws.
     textures: tuple = ()
+    # How non-metals reflect: Principled IOR, Specular IOR Level and Specular Tint (reflection_ior).
+    ior: float = 1.5
+    specular_level: float = 0.5
+    specular_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
 
     @property
     def emissive(self):
@@ -71,6 +75,25 @@ def scalar_input(node, name, fallback, warnings, fallback_label, maximum=None):
         warnings.append(f"{name} is not finite; using {fallback_label}.")
         return fallback
     return max(0.0, value) if maximum is None else max(0.0, min(maximum, value))
+
+
+def reflection_ior(ior, level):
+    """The IOR that reflects as Blender's Principled shader does at normal incidence: F0 of `ior`,
+    scaled by 2 x Specular IOR Level (`level`; 0.5 leaves it, 0 removes the reflection), turned back
+    into an IOR as Cycles does. VisGL reads only `ior`; VisRTX multiplies it with `specular` and
+    `specularColor`, so the level goes into the IOR for both."""
+    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2 * 2.0 * level
+    root = math.sqrt(min(max(f0, 0.0), 0.99))
+    return (1.0 + root) / (1.0 - root)
+
+
+def specular_tint(node, warnings):
+    """Specular Tint, a colour from Blender 4.0 on (a value before, which has no ANARI counterpart)."""
+    socket = node.inputs.get("Specular Tint")
+    if socket is None or socket.type != "RGBA":
+        return (1.0, 1.0, 1.0)
+    return tuple(max(0.0, float(v)) for v in constant_input(node, "Specular Tint", (1.0, 1.0, 1.0, 1.0), warnings,
+                                                             "white"))[:3]
 
 
 def principled_shader(tree):
@@ -148,6 +171,9 @@ def material_description(material):
     opacity = scalar_input(node, "Alpha", 1.0, sink("opacity"), "full opacity", 1.0)
     metallic = scalar_input(node, "Metallic", 0.0, sink("metallic"), "non-metallic", 1.0)
     roughness = scalar_input(node, "Roughness", 0.5, sink("roughness"), "roughness 0.5", 1.0)
+    ior = max(1.0, scalar_input(node, "IOR", 1.5, warnings, "IOR 1.5"))
+    specular_level = scalar_input(node, "Specular IOR Level", 0.5, warnings, "level 0.5")
+    tint = specular_tint(node, warnings)
     emission_color = tuple(constant_input(
         node, "Emission Color", (0.0, 0.0, 0.0), sink("emission"), "no emission"
     ))[:3]
@@ -173,7 +199,7 @@ def material_description(material):
     return MaterialDescription(
         base_color, opacity, metallic, roughness, emission_color, emission_strength,
         is_principled=True, warnings=tuple(warnings), viewport_color=viewport[:3],
-        textures=tuple(textures.items()),
+        textures=tuple(textures.items()), ior=ior, specular_level=specular_level, specular_tint=tint,
     )
 
 
@@ -241,6 +267,15 @@ def material_export(description, preferred):
         texture = sampled("normal", "normal")
         if texture is not None:
             parameters.append(("normal", anari.SAMPLER, texture))
+        # Non-metals reflect by IOR and Specular IOR Level. VisRTX's specular defaults to 0 (no
+        # reflection at all); VisGL ignores specular and specularColor, so Specular Tint is VisRTX's.
+        for name, data_type, value in (
+            ("ior", anari.FLOAT32, reflection_ior(description.ior, description.specular_level)),
+            ("specular", anari.FLOAT32, 1.0),
+            ("specularColor", anari.FLOAT32_VEC3, description.specular_tint),
+        ):
+            if support.supports(name, data_type):
+                parameters.append((name, data_type, value))
     elif description.is_principled:
         for requested, name in (
             (description.metallic != 0.0 or description.texture("metallic"), "metallic"),

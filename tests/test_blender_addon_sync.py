@@ -704,6 +704,58 @@ class SceneBoundsTests(unittest.TestCase):
         self.assertIsNone(self.bounds())
 
 
+class ReflectionTests(unittest.TestCase):
+    """IOR, Specular IOR Level and Specular Tint: how non-metals reflect (materials.reflection_ior)."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.material, self.shader = principled_material("Reflection")
+
+    def test_the_level_scales_f0_as_blender_does(self):
+        def f0(ior):
+            return ((ior - 1.0) / (ior + 1.0)) ** 2
+
+        self.assertAlmostEqual(materials.reflection_ior(1.5, 0.5), 1.5)
+        self.assertAlmostEqual(materials.reflection_ior(1.5, 0.0), 1.0)
+        for ior, level in ((1.5, 1.0), (1.45, 0.25), (2.4, 0.8), (1.33, 0.5)):
+            with self.subTest(ior=ior, level=level):
+                self.assertAlmostEqual(f0(materials.reflection_ior(ior, level)), f0(ior) * 2.0 * level, places=9)
+        self.assertLess(f0(materials.reflection_ior(10.0, 1.0)), 1.0, "F0 stays below 1")
+
+    def test_the_description_reads_ior_level_and_tint(self):
+        self.shader.inputs["IOR"].default_value = 1.33
+        self.shader.inputs["Specular IOR Level"].default_value = 0.25
+        self.shader.inputs["Specular Tint"].default_value = (1.0, 0.5, 0.25, 1.0)
+        description = materials.material_description(self.material)
+        self.assertAlmostEqual(description.ior, 1.33, places=5)
+        self.assertEqual(description.specular_level, 0.25)
+        self.assertEqual(description.specular_tint, (1.0, 0.5, 0.25))
+        self.assertFalse(description.warnings)
+
+    def test_linked_reflection_inputs_keep_blenders_defaults_with_a_note(self):
+        value = self.material.node_tree.nodes.new("ShaderNodeValue")
+        self.material.node_tree.links.new(value.outputs[0], self.shader.inputs["IOR"])
+        self.material.node_tree.links.new(value.outputs[0], self.shader.inputs["Specular IOR Level"])
+        description = materials.material_description(self.material)
+        self.assertEqual((description.ior, description.specular_level), (1.5, 0.5))
+        self.assertIn("IOR is linked; using IOR 1.5.", description.warnings)
+        self.assertIn("Specular IOR Level is linked; using level 0.5.", description.warnings)
+
+    def test_physically_based_export_sends_ior_specular_and_tint(self):
+        support = anari.MaterialSupport("physicallyBased", [
+            ("baseColor", anari.FLOAT32_VEC3), ("ior", anari.FLOAT32), ("specular", anari.FLOAT32),
+            ("specularColor", anari.FLOAT32_VEC3),
+        ], ())
+        description = materials.MaterialDescription(is_principled=True, ior=1.5, specular_level=1.0,
+                                                     specular_tint=(1.0, 0.0, 0.0))
+        values = {name: value for name, _type, value in materials.material_export(description, support)[1]}
+        self.assertAlmostEqual(values["ior"], materials.reflection_ior(1.5, 1.0))
+        self.assertEqual((values["specular"], values["specularColor"]), (1.0, (1.0, 0.0, 0.0)))
+        unadvertised = anari.MaterialSupport("physicallyBased", [("baseColor", anari.FLOAT32_VEC3)], ())
+        names = {name for name, _type, _value in materials.material_export(description, unadvertised)[1]}
+        self.assertFalse(names & {"ior", "specular", "specularColor"})
+
+
 class MaterialExportTests(unittest.TestCase):
     def setUp(self):
         matte = anari.MaterialSupport("matte", [

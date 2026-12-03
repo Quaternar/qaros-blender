@@ -35,6 +35,9 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 - A glTF import with a normal map no longer warns that its images read different UV maps.
 - An Image Texture with **Clip** extension draws black outside the image, as Blender does,
   instead of repeating its edge pixels.
+- Non-metals reflect on VisRTX: the stream never set VisRTX's specular, which defaults to none,
+  so plastic, paint and wood showed no highlights there. **IOR**, **Specular IOR Level** and, on
+  VisRTX, **Specular Tint** now carry over on VisGL and VisRTX.
 
 ## [0.8.0] - 2026-12-02
 

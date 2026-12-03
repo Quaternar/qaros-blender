@@ -179,6 +179,36 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertAlmostEqual(clip_left, extend_left, delta=4, msg=brightness)
         self.assertLess(clip_right, extend_right - 40, brightness)
 
+    def test_non_metals_reflect_by_ior_and_specular_ior_level(self):
+        """Sun from behind the camera: the highlight grows with Specular IOR Level as F0 does, and
+        IOR 1 reflects nothing, on VisGL (through ior) and VisRTX (ior, specular and specularColor)."""
+        if self.support.subtype != "physicallyBased":
+            self.skipTest(f"{BACKEND} has no physically based material")
+
+        def reflecting(level, ior=1.5, tint=(1.0, 1.0, 1.0, 1.0)):
+            def setup(tree, shader):
+                shader.inputs["Base Color"].default_value = (0.2, 0.2, 0.2, 1.0)
+                shader.inputs["Roughness"].default_value = 0.4
+                shader.inputs["Specular IOR Level"].default_value = level
+                shader.inputs["IOR"].default_value = ior
+                shader.inputs["Specular Tint"].default_value = tint
+            return setup
+
+        head_on = (math.radians(90), 0.0, 0.0)
+        colour = {}
+        for label, setup in (("level 0", reflecting(0.0)), ("level 0.5", reflecting(0.5)),
+                             ("level 1", reflecting(1.0)), ("ior 1", reflecting(0.5, ior=1.0)),
+                             ("red tint", reflecting(0.5, tint=(1.0, 0.0, 0.0, 1.0)))):
+            self.scene(setup, head_on)
+            colour[label] = self.render()[24:40, 24:40, :3].mean(axis=(0, 1))
+        brightness = {label: float(value.mean()) for label, value in colour.items()}
+        self.assertGreater(brightness["level 0.5"], brightness["level 0"] + 20, brightness)
+        self.assertGreater(brightness["level 1"], brightness["level 0.5"] + 10, brightness)
+        self.assertAlmostEqual(brightness["ior 1"], brightness["level 0"], delta=3, msg=brightness)
+        if BACKEND == "visrtx":  # VisGL has no specularColor
+            red = colour["red tint"]
+            self.assertGreater(red[0], red[1] + 20, colour)
+
     def value_pair(self, socket, value, metallic):
         """(rendered with the value as an image, rendered with it as a constant)."""
         def textured(tree, shader):
@@ -375,6 +405,8 @@ class RenderedTextureTests(unittest.TestCase):
         tree = material.node_tree
         shader = tree.nodes["Principled BSDF"]
         shader.inputs["Base Color"].default_value = (0.8, 0.8, 0.8, 1.0)
+        # Diffuse only: a highlight depends on where each half sits in view, the halves compare lighting.
+        shader.inputs["Specular IOR Level"].default_value = 0.0
         node = tree.nodes.new("ShaderNodeNormalMap")
         tree.links.new(image_node(tree, uniform("Normal", rgba)).outputs["Color"], node.inputs["Color"])
         tree.links.new(node.outputs["Normal"], shader.inputs["Normal"])
