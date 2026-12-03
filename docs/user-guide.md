@@ -258,6 +258,17 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 - **Between the image and the input,** these carry over: reroutes, **Separate Color** (RGB), a **Mix** (Mix or Multiply) with a constant factor and a constant other colour, and **Mapping** on the image's **Vector** (tiling, offset, rotation). Anything else (ramps, math, Hue/Saturation, procedural textures) is not followed: the input keeps its constant value, and **Diagnostics** names the node.
 - **UVs:** the map a **UV Map** node names, else the mesh's active render UV map, as Blender does. One UV map per material.
 - **Closest** interpolation and the **Extend** and **Mirror** extensions carry over.
+- **Image kinds:**
+
+  | Kind | In QAROS |
+  |---|---|
+  | File, packed into the .blend, 16-bit PNG | streamed |
+  | EXR and other float images | streamed; values above 1 are drawn at 1, with a note in **Diagnostics** |
+  | UDIM (tiled) | first tile only, with a note |
+  | Movie | first frame, as a still image, with a note |
+  | Image sequence | not streamed: the input keeps its constant value, with a note |
+
+- **glTF imports** (packed occlusion/roughness/metallic through **Separate Color**, normal map) stream without notes.
 - Shown in **Material Preview** and **Rendered** shading, and in **Solid** with **Color: Texture** (Base Color only).
 - **Painting** an image updates the stream within a moment (at most about three times a second for large images).
 - An image is averaged down to at most 4096 pixels a side. Where a renderer cannot draw an input's image it shows the image's average, with a note in **Diagnostics**.
@@ -291,6 +302,7 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 - **Moving many objects at once is slower:** objects in motion are drawn one by one until they rest for about 2 s.
 - **Geometry:** meshes, and curves and volumes as far as they convert to a mesh.
 - **Gaussian splats and point clouds are not streamed.** This covers point cloud and Gaussian splat objects (Blender 5.3 and later) and meshes with vertices but no faces, such as a 3DGS PLY imported as loose vertices in Blender 5.2 or earlier. **Diagnostics** and **Active Object** list each as **'name': Gaussian splats and point clouds are not streamed** (**'name': has no faces: not streamed** for other meshes without faces), and the same line is written once per object to Blender's console as `[qaros-anari] ...`. **Fit Scene to Volume** leaves them out, so it frames only what is streamed.
-- **Image textures** stream as 8-bit images of at most 4096 pixels a side, through UV maps only (Flat projection), on the inputs and nodes under [Image textures](#image-textures). Known gaps and untested cases: [Quaternar#826](https://github.com/Quaternar/Quaternar/issues/826).
+- **Image textures** stream as 8-bit images of at most 4096 pixels a side, through UV maps only (Flat projection), on the inputs and nodes under [Image textures](#image-textures). UDIM images show their first tile, movies their first frame; image sequences are not streamed.
+- **Mirrored objects on VisGL:** a smooth-shaded object with a negative scale on one axis that moves or is drawn alone shows unlit (dark) on VisGL. Still objects merged with others light correctly; VisRTX is not affected. Known gaps and untested cases: [Quaternar#826](https://github.com/Quaternar/Quaternar/issues/826).
 - **One app volume per Blender,** placed at the scene's world origin; no camera, collection or origin object is used to place it.
 - Windows only.

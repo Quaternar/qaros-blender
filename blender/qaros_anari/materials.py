@@ -164,7 +164,9 @@ def material_description(material):
         socket = node.inputs.get("Emission Color")
         if socket is not None and socket.is_linked:
             emission_color, emission_strength = (0.0, 0.0, 0.0), 0.0
-    uv_maps = {texture.uv_map for texture in textures.values()}
+    # "" is the mesh's active render UV map, unknown here: only two named maps surely differ. A glTF
+    # import names its one map on the Normal Map node and leaves the image nodes on the default.
+    uv_maps = {texture.uv_map for texture in textures.values()} - {""}
     if len(uv_maps) > 1:
         first = next(iter(textures.values())).uv_map or "the active render UV map"
         warnings.append(f"Images read different UV maps; all are drawn through {first}.")

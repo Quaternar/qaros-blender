@@ -287,6 +287,7 @@ def mapping_matrix(node):
 def principled_textures(shader, warnings):
     """((input key, TextureReference), ...) for every Principled input an image feeds, and the input
     keys whose link was reported here (their constant fallback needs no second warning)."""
+    from .textures import image_kind  # imports numpy, which plain-Python readers of this module lack
     from .world import image_source  # world holds the image helpers; imported late, it is heavy
 
     found = []
@@ -309,11 +310,16 @@ def principled_textures(shader, warnings):
             image = texture.image
             if image is None:
                 raise Unsupported("its Image Texture has no image")
+            streamed, note = image_kind(image)
+            if not streamed:
+                raise Unsupported(note)
             uv_map, in_transform = vector_chain(texture)
         except Unsupported as reason:
             warnings.append(f"{socket_name} is linked; {reason}; using its constant value.")
             reported.add(key)
             continue
+        if note:
+            warnings.append(f"{socket_name}: {note}.")
         if texture.projection != "FLAT":
             warnings.append(f"{socket_name}: Image Texture projection {texture.projection.title()} is drawn as Flat.")
         found.append((key, TextureReference(

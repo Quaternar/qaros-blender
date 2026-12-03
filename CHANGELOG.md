@@ -8,6 +8,20 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Added
+
+- **Diagnostics** says what happens to special image kinds: a UDIM image streams its first tile, a
+  movie its first frame, and an EXR or other float image draws values above 1 at 1. An image
+  sequence is not streamed: its input keeps its constant value, with a note. Packed images and
+  16-bit PNGs stream as before.
+
+### Fixed
+
+- Mirrored objects (a negative scale on one axis) that stand still among many others showed
+  unlit on VisGL when smooth shaded. Mirrored objects drawn on their own still do; the
+  [user guide](docs/user-guide.md#limitations) says so.
+- A glTF import with a normal map no longer warns that its images read different UV maps.
+
 ## [0.8.0] - 2026-12-02
 
 ### Added

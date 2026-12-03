@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -75,12 +76,15 @@ class RenderedTextureTests(unittest.TestCase):
         bpy.context.scene.collection.objects.link(sun)
         bpy.context.view_layer.update()
 
-    def render(self):
+    def render(self, inspect=None):
+        """The frame as (SIZE, SIZE, RGBA) ints; `inspect(mirror)` runs once the scene is applied."""
         device = self.device
         mirror = sync.SceneMirror(device)
         mirror.configure_renderer(0.05, (0.0, 0.0, 0.0, 0.0))
         capture = sync.SceneCapture(material_support=mirror.material_support)
         mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        if inspect is not None:
+            inspect(mirror)
         camera = device.new("Camera", "perspective")
         frame = device.new("Frame")
         try:
@@ -242,6 +246,115 @@ class RenderedTextureTests(unittest.TestCase):
             brightness[label] = self.centre(self.render())
         self.assertGreater(brightness["-x"], brightness["+x"] + 40, brightness)
         self.assertGreater(brightness["+y"], brightness["-y"] + 40, brightness)
+
+    def mirrored_grid(self, rgba, mirroring, smooth=False):
+        """16 small planes with one normal-mapped material, so they merge into one chunk: 8 as they are
+        on the left (Blender -X), 8 mirrored on the right, by flipping their UV islands in U (`uv`) or
+        by a negative X scale (`scale`)."""
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        material = bpy.data.materials.new("Bumped")
+        if bpy.app.version < (5, 0, 0):
+            material.use_nodes = True
+        tree = material.node_tree
+        shader = tree.nodes["Principled BSDF"]
+        shader.inputs["Base Color"].default_value = (0.8, 0.8, 0.8, 1.0)
+        node = tree.nodes.new("ShaderNodeNormalMap")
+        tree.links.new(image_node(tree, uniform("Normal", rgba)).outputs["Color"], node.inputs["Color"])
+        tree.links.new(node.outputs["Normal"], shader.inputs["Normal"])
+        for column in range(4):
+            for row in range(4):
+                x, z = -1.5 + column, -1.5 + row
+                bpy.ops.mesh.primitive_plane_add(size=0.8, location=(x, 0.0, z), rotation=(math.pi / 2, 0, 0))
+                plane = bpy.context.active_object
+                plane.data.materials.append(material)
+                for polygon in plane.data.polygons:
+                    polygon.use_smooth = smooth
+                if x > 0 and mirroring == "uv":
+                    for loop in plane.data.uv_layers.active.data:
+                        loop.uv = (1.0 - loop.uv[0], loop.uv[1])
+                elif x > 0:
+                    plane.scale = (-1.0, 1.0, 1.0)
+        sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
+        sun.data.energy = 3.0
+        sun.rotation_euler = (math.radians(90), 0.0, math.radians(-70))
+        bpy.context.scene.collection.objects.link(sun)
+        bpy.context.view_layer.update()
+
+    def halves_brightness(self, img):
+        """Mean RGB of the drawn pixels in the left and the right half of the frame."""
+        def mean(half):
+            drawn = half[:, :, 3] > 0
+            self.assertGreater(drawn.sum(), 20, "the planes are not in the frame")
+            return half[:, :, :3][drawn].mean()
+        return mean(img[:, : SIZE // 2]), mean(img[:, SIZE // 2:])
+
+    def check_mirrored_chunk(self, mirroring, smooth=False):
+        """Cycles flips a normal map's X with the UVs: a +x map on a mirrored island tilts light as a -x
+        map does on one as it is. Holds inside one merged chunk, where mirrored and plain islands share
+        one surface and only each vertex's tangent handedness tells them apart."""
+        if self.support.subtype != "physicallyBased":
+            self.skipTest(f"{BACKEND} has no physically based material")
+
+        def merged(mirror):
+            self.assertEqual(sorted(len(chunk.members) for chunk in mirror.chunks), [16], "not merged into one chunk")
+
+        brightness = {}
+        for label, rgba in (("+x", (0.85, 0.5, 0.85, 1.0)), ("-x", (0.15, 0.5, 0.85, 1.0))):
+            self.mirrored_grid(rgba, mirroring, smooth)
+            brightness[label] = self.halves_brightness(self.render(merged))
+        (plus_left, plus_right), (minus_left, minus_right) = brightness["+x"], brightness["-x"]
+        self.assertGreater(plus_right, plus_left + 30, brightness)  # mirrored +x lit like plain -x
+        self.assertGreater(minus_left, minus_right + 30, brightness)
+        self.assertAlmostEqual(plus_right, minus_left, delta=8, msg=brightness)
+
+    def test_mirrored_uv_islands_in_a_merged_chunk_tilt_light_as_cycles_does(self):
+        self.check_mirrored_chunk("uv")
+
+    def test_negatively_scaled_objects_in_a_merged_chunk_tilt_light_as_cycles_does(self):
+        self.check_mirrored_chunk("scale")
+
+    def test_negatively_scaled_smooth_objects_in_a_merged_chunk_tilt_light_as_cycles_does(self):
+        self.check_mirrored_chunk("scale", smooth=True)
+
+    def test_gltf_packed_orm_and_normal_map_reach_the_device(self):
+        """tests/gltf/orm_normal.glb through Blender's importer: the ORM image's halves (rough and
+        dielectric | glossy metal) render apart, and its +X normal map darkens the plane as a +x map
+        does in check_normal_map (sun from +X)."""
+        if self.support.subtype != "physicallyBased":
+            self.skipTest(f"{BACKEND} has no physically based material")
+        gltf = Path(__file__).resolve().parent / "gltf" / "orm_normal.glb"
+
+        def imported(keep_normal_map):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            bpy.ops.import_scene.gltf(filepath=str(gltf))
+            tree = bpy.data.materials["OrmNormal"].node_tree
+            if not keep_normal_map:
+                tree.links.remove(next(link for link in tree.links if link.to_socket.name == "Normal"))
+            sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
+            sun.data.energy = 3.0
+            sun.rotation_euler = (math.radians(90), 0.0, math.radians(-70))
+            bpy.context.scene.collection.objects.link(sun)
+            bpy.context.view_layer.update()
+            return self.render()
+
+        bumped, flat = imported(True), imported(False)
+        rough, metal = self.left(flat)[:, :, :3].mean(), self.right(flat)[:, :, :3].mean()
+        self.assertGreater(abs(rough - metal), 10.0, "the ORM halves render alike")
+        self.assertGreater(self.centre(flat), self.centre(bumped) + 20, "the +X normal map does not darken")
+
+    def test_negatively_scaled_smooth_standalone_objects_light_as_plain_ones(self):
+        """Not merged: the mirroring transform reaches the backend as the instance's, not baked."""
+        if BACKEND == "visgl":
+            self.skipTest("VisGL treats a mirroring instance's triangles as back faces and lights them from behind")
+
+        def standalone(mirror):
+            self.assertFalse(mirror.chunks, "merged into a chunk")
+
+        with mock.patch.object(sync, "BATCH_MIN_OBJECTS", 1000):
+            self.mirrored_grid((0.5, 0.5, 1.0, 1.0), "scale", smooth=True)  # a flat normal map
+            left, right = self.halves_brightness(self.render(standalone))
+        self.assertGreater(left, 100.0, "the plain planes are not lit")
+        self.assertAlmostEqual(right, left, delta=8)
 
 
 if __name__ == "__main__":

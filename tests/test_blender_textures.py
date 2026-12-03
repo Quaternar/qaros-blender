@@ -6,6 +6,7 @@ recording fake stands in for it):
     blender -b --factory-startup --python-exit-code 1 --python test_blender_textures.py"""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 import bpy
@@ -357,6 +358,154 @@ class CaptureTests(unittest.TestCase):
         (pixels,) = again.textures.values()
         np.testing.assert_allclose(again.materials["Tex"].base_color, (0.0, 0.0, 1.0), atol=1e-3)
         self.assertEqual(np.frombuffer(pixels.data, dtype=np.uint8)[2], 255)
+
+
+GLTF = Path(__file__).resolve().parent / "gltf" / "orm_normal.glb"
+
+
+class GltfTests(unittest.TestCase):
+    """What Blender's glTF importer builds: an occlusion/roughness/metallic image through Separate
+    Color, a normal map whose Normal Map node names the UV map (tests/gltf/make_orm_normal_glb.py)."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_packed_orm_and_normal_map_become_samplers_without_warnings(self):
+        bpy.ops.import_scene.gltf(filepath=str(GLTF))
+        description = materials.material_description(bpy.data.materials["OrmNormal"])
+        roughness, metallic, normal = (description.texture(k) for k in ("roughness", "metallic", "normal"))
+        self.assertEqual((roughness.source[1], metallic.source[1]), ("ORM", "ORM"))
+        texel = (1.0, 0.3, 0.7, 1.0)  # occlusion, roughness, metallic
+        self.assertEqual((roughness.apply(texel)[0], metallic.apply(texel)[0]), (0.3, 0.7))
+        self.assertEqual((normal.source[1], normal.encoding), ("Normal", "linear"))
+        self.assertEqual(description.warnings, ())
+
+    def test_images_on_two_named_uv_maps_still_warn(self):
+        material = textured_material("Tex", image("Checker"), uv_map="First")
+        tree = material.node_tree
+        rough = tree.nodes.new("ShaderNodeTexImage")
+        rough.image = image("Rough")
+        uv = tree.nodes.new("ShaderNodeUVMap")
+        uv.uv_map = "Second"
+        tree.links.new(uv.outputs["UV"], rough.inputs["Vector"])
+        tree.links.new(rough.outputs["Color"], tree.nodes["Principled BSDF"].inputs["Roughness"])
+        self.assertEqual(materials.material_description(material).warnings,
+                         ("Images read different UV maps; all are drawn through First.",))
+
+
+def saved(folder, name, rgba, size=(4, 4), file_format="PNG", depth="8", float_buffer=False):
+    """`rgba` written to `folder/name` by Blender (Standard view: the values as they are) and loaded."""
+    scene = bpy.context.scene
+    scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "None"
+    settings = scene.render.image_settings
+    settings.file_format = file_format
+    settings.color_depth = depth
+    settings.color_mode = "RGBA"
+    img = bpy.data.images.new("tmp " + name, size[0], size[1], alpha=True, float_buffer=float_buffer)
+    img.pixels.foreach_set(np.tile(np.array(rgba, dtype=np.float32), size[0] * size[1]))
+    path = str(Path(folder) / name)
+    img.save_render(path, scene=scene)
+    bpy.data.images.remove(img)
+    return path
+
+
+def first_texel(pixels):
+    return tuple(int(v) for v in np.frombuffer(pixels.data, dtype=np.uint8)[:4])
+
+
+class ImageKindTests(unittest.TestCase):
+    """Each kind of image Blender loads: streamed whole, in part (and the warning says which part), or
+    not at all (the input keeps its constant, and the warning says why)."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # a loaded movie stays open
+        self.addCleanup(self.folder.cleanup)
+
+    def described(self, img):
+        return materials.material_description(textured_material("Tex", img))
+
+    def test_16_bit_png_sends_what_the_8_bit_png_sends(self):
+        eight = textures.texture_pixels(bpy.data.images.load(saved(self.folder.name, "a8.png", (0.5, 0.25, 1.0, 1.0))))
+        sixteen = bpy.data.images.load(saved(self.folder.name, "a16.png", (0.5, 0.25, 1.0, 1.0), depth="16"))
+        self.assertTrue(sixteen.is_float, "Blender loads a 16-bit PNG as linear floats")
+        pixels = textures.texture_pixels(sixteen)
+        np.testing.assert_allclose(first_texel(pixels), first_texel(eight), atol=1)
+        self.assertFalse(pixels.clipped)
+        self.assertFalse(self.described(sixteen).warnings, self.described(sixteen).warnings)
+
+    def test_exr_streams_as_linear_and_values_above_one_are_clipped_with_a_warning(self):
+        linear = bpy.data.images.load(
+            saved(self.folder.name, "grey.exr", (0.214, 0.214, 0.214, 1.0), file_format="OPEN_EXR", depth="32",
+                  float_buffer=True))
+        pixels = textures.texture_pixels(linear)
+        self.assertAlmostEqual(first_texel(pixels)[0], 128, delta=1)  # linear 0.214 is sRGB 0.5
+        self.assertFalse(pixels.clipped)
+        bright = bpy.data.images.load(
+            saved(self.folder.name, "bright.exr", (4.0, 0.5, 0.0, 1.0), file_format="OPEN_EXR", depth="32",
+                  float_buffer=True))
+        self.assertTrue(textures.texture_pixels(bright).clipped)
+        plane("A", textured_material("Tex", bright))
+        bpy.context.view_layer.update()
+        snapshot = sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True)
+        self.assertIsNotNone(snapshot.materials["Tex"].base_color_texture)
+        self.assertIn("Image 'bright.exr' holds values above 1; they are drawn at 1.", snapshot.materials["Tex"].warnings)
+
+    def test_a_packed_image_streams_without_its_file(self):
+        path = saved(self.folder.name, "packed.png", RED)
+        img = bpy.data.images.load(path)
+        img.pack()
+        Path(path).unlink()
+        img.reload()
+        self.assertEqual(first_texel(textures.texture_pixels(img)), (255, 0, 0, 255))
+        self.assertFalse(self.described(img).warnings)
+
+    def test_udim_streams_its_first_tile_and_says_so(self):
+        saved(self.folder.name, "tile.1001.png", RED)
+        saved(self.folder.name, "tile.1002.png", BLUE)
+        img = bpy.data.images.load(str(Path(self.folder.name) / "tile.1001.png"))
+        img.source = "TILED"
+        img.filepath = str(Path(self.folder.name) / "tile.<UDIM>.png")
+        img.reload()
+        self.assertEqual(first_texel(textures.texture_pixels(img)), (255, 0, 0, 255))
+        description = self.described(img)
+        self.assertIsNotNone(description.base_color_texture)
+        self.assertEqual(description.warnings, (
+            "Base Color: UDIM image 'tile.1001.png' streams its tile 1001 only; the other tiles are left out.",))
+
+    def test_a_movie_streams_its_first_frame_and_says_so(self):
+        scene = bpy.context.scene
+        scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 16, 16, 100
+        scene.frame_start, scene.frame_end = 1, 2
+        scene.render.image_settings.media_type = "VIDEO"
+        scene.render.image_settings.file_format = "FFMPEG"
+        scene.render.ffmpeg.format = "MPEG4"
+        scene.render.ffmpeg.codec = "H264"
+        scene.render.engine = "BLENDER_WORKBENCH"
+        scene.render.filepath = str(Path(self.folder.name) / "movie_")
+        scene.camera = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
+        scene.collection.objects.link(scene.camera)
+        bpy.ops.render.render(animation=True)
+        (movie,) = Path(self.folder.name).glob("movie_*")
+        img = bpy.data.images.load(str(movie))
+        self.assertEqual(img.source, "MOVIE")
+        self.assertIsNotNone(textures.texture_pixels(img))
+        description = self.described(img)
+        self.assertIsNotNone(description.base_color_texture)
+        self.assertEqual(description.warnings, (
+            f"Base Color: movie '{img.name}' streams its first frame as a still image.",))
+
+    def test_an_image_sequence_keeps_the_constant_and_says_why(self):
+        saved(self.folder.name, "seq_0001.png", RED)
+        saved(self.folder.name, "seq_0002.png", BLUE)
+        img = bpy.data.images.load(str(Path(self.folder.name) / "seq_0001.png"))
+        img.source = "SEQUENCE"
+        description = self.described(img)
+        self.assertIsNone(description.base_color_texture)
+        self.assertEqual(description.warnings, (
+            "Base Color is linked; image sequence 'seq_0001.png' is not streamed (Blender holds no pixels for it "
+            "here); using its constant value.",))
 
 
 class MirrorTests(unittest.TestCase):

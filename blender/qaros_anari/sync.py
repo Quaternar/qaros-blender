@@ -639,6 +639,8 @@ class SceneCapture:
                     warnings.append(f"Image '{texture.source[1]}' has no pixels; using the constant value.")
                     continue
                 kept.append((name, texture))
+                if pixels.clipped:
+                    warnings.append(f"Image '{texture.source[1]}' holds values above 1; they are drawn at 1.")
                 average = texture.apply(pixels.mean)
                 if name == "base_color":
                     changes["base_color"] = tuple(max(0.0, v) for v in average[:3])
@@ -1085,14 +1087,19 @@ class SceneMirror:
             part_positions, part_normals, part_indices, _key = part[:4]
             matrix = np.array(self.batched[name][1], dtype=np.float32).reshape(4, 4).T
             rotation = matrix[:3, :3]
+            mirrored = np.linalg.det(rotation) < 0
             if part_uvs(part) is not None:  # one material: every member has UVs or none has
                 uvs.append(part_uvs(part))
             if part_tangents(part) is not None:
                 # Tangents follow the surface like positions; a mirroring transform flips handedness.
                 turned = part_tangents(part)[:, :3] @ rotation.T
                 turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
-                sign = -1.0 if np.linalg.det(rotation) < 0 else 1.0
+                sign = -1.0 if mirrored else 1.0
                 tangents.append(np.concatenate([turned, part_tangents(part)[:, 3:] * sign], axis=1))
+            if mirrored and part_indices.ndim == 2 and part_indices.shape[1] == 3:  # triangles, not wires
+                # Baking a mirroring transform reverses each triangle's winding; turn it back, so the
+                # front face stays the side its normals face (VisGL lights a back face's flipped normal).
+                part_indices = part_indices[:, (0, 2, 1)]
             positions.append(part_positions @ rotation.T + matrix[:3, 3])
             if smooth:
                 baked = part_normals @ np.linalg.inv(rotation)

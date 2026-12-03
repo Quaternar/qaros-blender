@@ -27,6 +27,7 @@ class TexturePixels:
     data: bytes = field(repr=False)
     mean: tuple[float, float, float, float] = (0.8, 0.8, 0.8, 1.0)
     encoding: str = "srgb"
+    clipped: bool = False  # a float image held colour values above 1: they are sent as 1
 
     @property
     def anari_type(self):
@@ -63,6 +64,28 @@ def rgba(values, channels):
     return np.concatenate([grey, alpha], axis=2)
 
 
+def image_kind(image):
+    """(streamed, note) for an image by its source; `note` says what the stream leaves out, or None.
+
+    | Source | Pixels Blender gives | Stream |
+    |---|---|---|
+    | File, packed or not, 8/16-bit, EXR; Generated | the image | all of it (16-bit and EXR as linear floats) |
+    | UDIM tiles | the first tile only | that tile; the others are left out |
+    | Movie | its first frame | that frame, still |
+    | Image sequence | none until a frame is shown | nothing: the input's constant |"""
+    source = getattr(image, "source", "FILE")
+    name = image.name
+    if source == "TILED":
+        tiles = [tile.number for tile in image.tiles]
+        first = tiles[0] if tiles else 1001
+        return True, f"UDIM image '{name}' streams its tile {first} only; the other tiles are left out"
+    if source == "MOVIE":
+        return True, f"movie '{name}' streams its first frame as a still image"
+    if source == "SEQUENCE":
+        return False, f"image sequence '{name}' is not streamed (Blender holds no pixels for it here)"
+    return True, None
+
+
 def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb"):
     """The image's texels as TexturePixels, or None when it has none (a missing file).
     `encoding` `srgb` sends display values for colour inputs (ANARI UFIXED8_RGBA_SRGB); `linear`
@@ -74,6 +97,9 @@ def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb"):
     values = np.empty(columns * rows * channels, dtype=np.float32)
     image.pixels.foreach_get(values)
     pixels = rgba(np.nan_to_num(values.reshape(rows, columns, channels), nan=0.0, posinf=1.0, neginf=0.0), channels)
+    # An 8-bit image cannot exceed 1; a float one (EXR, HDR) can, and 8-bit texels cannot carry it.
+    # Above half an 8-bit step only: Blender's sRGB-to-linear on a 16-bit PNG turns 1 into 1.0000001.
+    clipped = bool(image.is_float) and bool((pixels[:, :, :3] > 1.0 + 0.5 / 255.0).any())
     # 8-bit sRGB images hold display values; float images (.exr) and non-colour data hold the
     # linear values Blender shades with.
     display = not image.is_float and image.colorspace_settings.name == "sRGB"
@@ -87,4 +113,4 @@ def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb"):
     rgb = srgb_to_linear(sample[:, :, :3]) if encoding == "srgb" else sample[:, :, :3]
     mean = tuple(float(c) for c in rgb.mean(axis=(0, 1))) + (float(sample[:, :, 3].mean()),)
     data = np.ascontiguousarray(np.round(pixels * 255.0).astype(np.uint8))
-    return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, encoding)
+    return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, encoding, clipped)
