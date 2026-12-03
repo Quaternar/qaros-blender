@@ -366,6 +366,7 @@ def principled_textures(shader, warnings):
         found.append((key, TextureReference(
             source=image_source(image),
             uv_map=uv_map or uv_override,
+            # ANARI filters only nearest and linear: Cubic and Smart are drawn Linear (a deliberate limit).
             interpolation="nearest" if texture.interpolation == "Closest" else "linear",
             extension=EXTENSIONS.get(texture.extension, "repeat"),
             # Emission alone can glow above 1: a float image's values are kept there (textures.py).
