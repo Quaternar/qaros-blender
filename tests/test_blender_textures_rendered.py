@@ -52,7 +52,10 @@ class RenderedTextureTests(unittest.TestCase):
         cls.device = cls.library.new_device()
         cls.device.set(cls.device.handle, "qar.stream", anari.BOOL, 0)
         cls.device.commit()
-        cls.support = cls.device.material_support()
+        # The renderer and material model the stream uses on this backend (OSPRay: SciVis, matte).
+        cls.support = sync.renderer_material_support(
+            sync.streaming_renderer(BACKEND or None)[2], cls.device.material_support()
+        )
 
     def scene(self, setup, sun_rotation=(math.radians(90), 0.0, math.radians(-70)), smooth=False):
         """A 2 m plane facing the camera (Blender -Y), a sun, the material setup(tree, shader) makes.
@@ -79,7 +82,7 @@ class RenderedTextureTests(unittest.TestCase):
     def render(self, inspect=None):
         """The frame as (SIZE, SIZE, RGBA) ints; `inspect(mirror)` runs once the scene is applied."""
         device = self.device
-        mirror = sync.SceneMirror(device)
+        mirror = sync.SceneMirror(device, backend=BACKEND or None)
         mirror.configure_renderer(0.05, (0.0, 0.0, 0.0, 0.0))
         capture = sync.SceneCapture(material_support=mirror.material_support)
         mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), True))

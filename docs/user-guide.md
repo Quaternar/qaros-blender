@@ -247,9 +247,9 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 
 | Input | How to connect it | VisGL | VisRTX | Helide | OSPRay |
 |---|---|---|---|---|---|
-| **Base Color** | image **Color** | yes | yes | yes | not checked |
+| **Base Color** | image **Color** | yes | yes | yes | yes |
 | **Metallic**, **Roughness** | image **Color**, or one channel through **Separate Color** | yes | yes | no | no |
-| **Alpha** | image **Alpha** (cut-outs, leaves) | yes | yes | no | not checked |
+| **Alpha** | image **Alpha** (cut-outs, leaves) | yes | yes | no | yes |
 | **Emission Color** | image **Color**; **Emission Strength** multiplies it | yes | yes | no | no |
 | **Normal** | image **Color** (Non-Color) → **Normal Map** (Tangent Space) | yes¹ | yes | no | no |
 
