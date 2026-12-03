@@ -43,7 +43,7 @@ SOCKETS = {key: socket for key, socket, _encoding, _kind in INPUTS}
 @dataclass(frozen=True, slots=True)
 class TextureReference:
     """One input's image in plain values. `source` identifies the image's pixels (world.image_source);
-    `encoding` how they are sent (`srgb` colour, `linear` data). `uv_map` is the UV map it reads
+    `encoding` how they are sent (`srgb` colour, `linear` data, `hdr` emission from a float image). `uv_map` is the UV map it reads
     ("": the mesh's active render UV map). Transforms are column-major FLOAT32_MAT4 tuples, None
     when the identity."""
 
@@ -327,7 +327,8 @@ def principled_textures(shader, warnings):
             uv_map=uv_map or uv_override,
             interpolation="nearest" if texture.interpolation == "Closest" else "linear",
             extension=EXTENSIONS.get(texture.extension, "repeat"),
-            encoding=encoding,
+            # Emission alone can glow above 1: a float image's values are kept there (textures.py).
+            encoding="hdr" if key == "emission" and image.is_float else encoding,
             in_transform=in_transform,
             out_transform=None if affine.identity else column_major(affine.matrix),
             out_offset=None if affine.identity or not any(affine.offset) else affine.offset,

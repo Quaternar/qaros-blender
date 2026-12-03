@@ -789,7 +789,7 @@ class SceneMirror:
         self.renderer = device.new("Renderer", subtype)
         self.groups = {}  # object name -> (group, [surfaces, geometries], triangles), None: no faces
         self.materials = {}  # material key -> material
-        self.images = {}  # image source -> device-owned UFIXED8_RGBA_SRGB 2D array of its texels
+        self.images = {}  # image source -> device-owned 2D array of its texels
         self.samplers = {}  # TextureReference -> image2D sampler, shared by every material using it
         self.material_parameters = {}  # material key -> names of the parameters last written
         self.repainted = False  # an image's pixels changed: the world needs a commit
@@ -855,7 +855,7 @@ class SceneMirror:
         for identity, pixels in pixels_by_identity.items():
             if pixels is None:
                 continue
-            array = self.device.array2d(pixels.anari_type, pixels.width, pixels.height, pixels.data, 4)
+            array = self.device.array2d(pixels.anari_type, pixels.width, pixels.height, pixels.data, pixels.item_bytes)
             previous = self.images.get(identity)
             self.images[identity] = array
             if previous is None:

@@ -4,6 +4,7 @@ mesh's UVs; a backend without samplers draws the image's mean colour. Needs no A
 recording fake stands in for it):
 
     blender -b --factory-startup --python-exit-code 1 --python test_blender_textures.py"""
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -506,6 +507,92 @@ class ImageKindTests(unittest.TestCase):
         self.assertEqual(description.warnings, (
             "Base Color is linked; image sequence 'seq_0001.png' is not streamed (Blender holds no pixels for it "
             "here); using its constant value.",))
+
+
+def emission_material(name, img):
+    """Black Base Color, `img` on Emission Color."""
+    material = bpy.data.materials.new(name)
+    blender_support.enable_nodes(material)
+    tree = material.node_tree
+    shader = tree.nodes["Principled BSDF"]
+    shader.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    texture = tree.nodes.new("ShaderNodeTexImage")
+    texture.image = img
+    tree.links.new(texture.outputs["Color"], shader.inputs["Emission Color"])
+    return material
+
+
+class HdrEmissionTests(unittest.TestCase):
+    """An emission image from a float image keeps its values above 1 (linear float32 texels); every
+    other input, and a float image that stays within 1, goes as 8-bit texels."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def captured(self, material):
+        plane("A", material)
+        bpy.context.view_layer.update()
+        return sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True)
+
+    def test_a_float_emission_image_keeps_values_above_one(self):
+        bright = image("Glow", colours=((4.0, 0.5, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)), float_buffer=True)
+        snapshot = self.captured(emission_material("Glow", bright))
+        description = snapshot.materials["Glow"]
+        self.assertEqual(description.texture("emission").encoding, "hdr")
+        self.assertFalse(description.warnings, description.warnings)
+        (pixels,) = snapshot.textures.values()
+        self.assertTrue(pixels.float_texels)
+        self.assertEqual((pixels.anari_type, pixels.item_bytes), (anari.FLOAT32_VEC4, 16))
+        texels = np.frombuffer(pixels.data, dtype=np.float32).reshape(pixels.height, pixels.width, 4)
+        np.testing.assert_allclose(texels[0, 0], (4.0, 0.5, 0.0, 1.0))
+        self.assertAlmostEqual(pixels.mean[0], 2.0, places=5)  # the image's mean, unclipped
+
+    def test_the_same_float_image_on_base_color_is_clipped_with_a_warning(self):
+        bright = image("Glow", colours=((4.0, 0.5, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)), float_buffer=True)
+        snapshot = self.captured(textured_material("Tex", bright))
+        self.assertEqual(snapshot.materials["Tex"].base_color_texture.encoding, "srgb")
+        self.assertIn("Image 'Glow' holds values above 1; they are drawn at 1.", snapshot.materials["Tex"].warnings)
+        (pixels,) = snapshot.textures.values()
+        self.assertFalse(pixels.float_texels)
+
+    def test_a_float_emission_image_within_one_goes_as_8_bit(self):
+        dim = image("Dim", colours=((0.214, 0.214, 0.214, 1.0), (0.0, 0.0, 0.0, 1.0)), float_buffer=True)
+        pixels = textures.texture_pixels(dim, encoding="hdr")
+        self.assertFalse(pixels.float_texels)
+        self.assertEqual(pixels.anari_type, anari.UFIXED8_RGBA_SRGB)
+        self.assertAlmostEqual(int(np.frombuffer(pixels.data, dtype=np.uint8)[0]), 128, delta=1)
+
+    def test_an_8_bit_emission_image_stays_srgb(self):
+        snapshot = self.captured(emission_material("Glow", image("Glow")))
+        self.assertEqual(snapshot.materials["Glow"].texture("emission").encoding, "srgb")
+
+    def test_float_texels_are_averaged_down_to_the_hdr_limit(self):
+        wide = image("Wide", size=(textures.MAX_HDR_TEXTURE_SIZE + 2, 2),
+                     colours=((8.0, 8.0, 8.0, 1.0), (2.0, 2.0, 2.0, 1.0)), float_buffer=True)
+        pixels = textures.texture_pixels(wide, encoding="hdr")
+        self.assertTrue(pixels.float_texels)
+        self.assertLessEqual(max(pixels.width, pixels.height), textures.MAX_HDR_TEXTURE_SIZE)
+        self.assertEqual(len(pixels.data), pixels.width * pixels.height * 16)
+        self.assertAlmostEqual(pixels.mean[0], 5.0, delta=0.01)
+
+    def test_infinite_texels_become_the_hdr_limit(self):
+        img = image("Inf", colours=((math.inf, 1.0, 1.0, 1.0), (2.0, 2.0, 2.0, 1.0)), float_buffer=True)
+        texels = np.frombuffer(textures.texture_pixels(img, encoding="hdr").data, dtype=np.float32)
+        self.assertEqual(texels[0], textures.HDR_LIMIT)
+
+    def test_the_mirror_sends_float_texels_as_a_float32_array(self):
+        plane("A", emission_material("Glow", image(
+            "Glow", colours=((4.0, 0.5, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)), float_buffer=True)))
+        bpy.context.view_layer.update()
+        device = TextureDevice()
+        mirror = sync.SceneMirror(device)
+        mirror.apply(sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        (array,) = device.of_kind("Array2D")
+        parameters = device.objects[array]["parameters"]
+        self.assertEqual((parameters["type"], parameters["size"], parameters["bytes"], parameters["item_bytes"]),
+                         (anari.FLOAT32_VEC4, (8, 4), 8 * 4 * 16, 16))
+        (material,) = device.of_kind("Material")
+        self.assertEqual(device.objects[material]["types"]["emissive"], anari.SAMPLER)
 
 
 class MirrorTests(unittest.TestCase):

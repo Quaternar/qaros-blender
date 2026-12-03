@@ -186,6 +186,36 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertGreater(left[1], left[0] + 20)
         self.assertGreater(right[0], right[1] + 20)
 
+    def test_a_float_emission_image_glows_above_one(self):
+        """A float image of 4 at Emission Strength 0.25 glows like a constant 1 at strength 1, as in
+        Blender; 8-bit texels would cut it to 1, a quarter of that."""
+        if self.support.subtype != "physicallyBased":
+            self.skipTest(f"{BACKEND} has no physically based material")
+
+        def emission(rgba, strength, textured):
+            def setup(tree, shader):
+                shader.inputs["Base Color"].default_value = (0, 0, 0, 1)
+                shader.inputs["Emission Strength"].default_value = strength
+                if not textured:
+                    shader.inputs["Emission Color"].default_value = rgba
+                    return
+                img = bpy.data.images.new("Glow", 8, 8, alpha=True, float_buffer=True)
+                img.pixels.foreach_set(np.tile(np.array(rgba, dtype=np.float32), 64))
+                tree.links.new(image_node(tree, img).outputs["Color"], shader.inputs["Emission Color"])
+            return setup
+
+        self.scene(emission((0.2, 0.2, 0.2, 1.0), 1.0, False))
+        dark = self.centre(self.render())
+        self.scene(emission((0.8, 0.8, 0.8, 1.0), 0.25, True))
+        quarter = self.centre(self.render())
+        self.scene(emission((0.8, 0.8, 0.8, 1.0), 1.0, False))
+        constant = self.centre(self.render())
+        self.scene(emission((3.2, 3.2, 3.2, 1.0), 0.25, True))
+        image = self.centre(self.render())
+        self.assertAlmostEqual(quarter, dark, delta=3.0, msg="a float image within 1 renders as its constant")
+        self.assertGreater(constant, dark + 40, "the constants themselves render alike")
+        self.assertAlmostEqual(image, constant, delta=3.0, msg="the image's values above 1 were cut")
+
     def test_every_image_input_with_a_flat_normal_map_renders_as_without_it(self):
         """All image inputs on one material: a flat normal map changes nothing. Catches a backend whose
         shader for that many samplers fails (VisGL cut it short and drew the surface black)."""

@@ -11,9 +11,12 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 ### Added
 
 - **Diagnostics** says what happens to special image kinds: a UDIM image streams its first tile, a
-  movie its first frame, and an EXR or other float image draws values above 1 at 1. An image
-  sequence is not streamed: its input keeps its constant value, with a note. Packed images and
-  16-bit PNGs stream as before.
+  movie its first frame, and an EXR or other float image outside **Emission Color** draws values
+  above 1 at 1. An image sequence is not streamed: its input keeps its constant value, with a
+  note. Packed images and 16-bit PNGs stream as before.
+- An EXR or other float image on **Emission Color** glows above 1 as in Blender, instead of being
+  cut to 1. Such an image takes four times the memory and is averaged down to at most 2048 pixels
+  a side; on other inputs, values above 1 are still drawn at 1.
 
 ### Fixed
 

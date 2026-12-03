@@ -4,7 +4,12 @@ UI thread and sent to the sync worker, which makes an ANARI `image2D` sampler of
 
 Pixels go as 8-bit sRGB RGBA (ANARI UFIXED8_RGBA_SRGB), row 0 at the bottom: Blender's order, and
 the one an ANARI 2D array is read in, with UV (0, 0) at its first texel. Four bytes a texel instead
-of sixteen as floats, and every backend filters it in linear light."""
+of sixteen as floats, and every backend filters it in linear light.
+
+The exception is an emission image with values above 1 (an EXR or HDR glow map, encoding `hdr`):
+8-bit texels would cut its bright parts to 1, so it goes as linear 32-bit floats (ANARI
+FLOAT32_VEC4, sixteen bytes a texel) at most MAX_HDR_TEXTURE_SIZE a side. FLOAT16_VEC4 would
+halve that, but VisGL draws a half-float image black (VisRTX reads it)."""
 from dataclasses import dataclass, field
 import math
 
@@ -15,6 +20,11 @@ from .world import srgb_to_linear
 # Larger images are averaged down to this many texels on their longer side: a photogrammetry tile
 # streams a few thousand of them, and a viewer at arm's length does not see more.
 MAX_TEXTURE_SIZE = 4096
+# Float texels cost four times as much: a 2048 x 2048 emission image holds 64 MB on the host and in
+# the backend, as much as a 4096 x 4096 8-bit one.
+MAX_HDR_TEXTURE_SIZE = 2048
+# A float texel's ceiling (the largest half float): infinities in an EXR become this.
+HDR_LIMIT = 65504.0
 
 
 @dataclass(frozen=True)
@@ -28,12 +38,19 @@ class TexturePixels:
     mean: tuple[float, float, float, float] = (0.8, 0.8, 0.8, 1.0)
     encoding: str = "srgb"
     clipped: bool = False  # a float image held colour values above 1: they are sent as 1
+    float_texels: bool = False  # `data` is linear float32 RGBA, values above 1 kept (encoding hdr)
 
     @property
     def anari_type(self):
         from . import anari
 
+        if self.float_texels:
+            return anari.FLOAT32_VEC4
         return anari.UFIXED8_RGBA_SRGB if self.encoding == "srgb" else anari.UFIXED8_VEC4
+
+    @property
+    def item_bytes(self):
+        return 16 if self.float_texels else 4
 
 
 def linear_to_srgb(values):
@@ -86,20 +103,36 @@ def image_kind(image):
     return True, None
 
 
+def float_pixels(pixels, max_size):
+    """Linear float RGBA `pixels` as float32 TexturePixels: colour kept above 1, alpha in [0, 1]."""
+    pixels = np.concatenate([np.clip(pixels[:, :, :3], 0.0, HDR_LIMIT), np.clip(pixels[:, :, 3:], 0.0, 1.0)], axis=2)
+    pixels = box_downsample(pixels, max_size)
+    step = max(1, max(pixels.shape[:2]) // 256)
+    mean = tuple(float(c) for c in pixels[::step, ::step].astype(np.float64).mean(axis=(0, 1)))
+    data = np.ascontiguousarray(pixels, dtype=np.float32)
+    return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, "linear", float_texels=True)
+
+
 def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb"):
     """The image's texels as TexturePixels, or None when it has none (a missing file).
     `encoding` `srgb` sends display values for colour inputs (ANARI UFIXED8_RGBA_SRGB); `linear`
-    sends the values Blender shades with, for data inputs (UFIXED8_VEC4: roughness, normals)."""
+    sends the values Blender shades with, for data inputs (UFIXED8_VEC4: roughness, normals); `hdr`
+    (emission from a float image) sends linear floats when the image holds values above 1, else as
+    `srgb`."""
     columns, rows = image.size
     channels = image.channels
     if not columns or not rows or not channels:
         return None
     values = np.empty(columns * rows * channels, dtype=np.float32)
     image.pixels.foreach_get(values)
-    pixels = rgba(np.nan_to_num(values.reshape(rows, columns, channels), nan=0.0, posinf=1.0, neginf=0.0), channels)
+    pixels = rgba(np.nan_to_num(values.reshape(rows, columns, channels), nan=0.0, posinf=HDR_LIMIT, neginf=0.0), channels)
     # An 8-bit image cannot exceed 1; a float one (EXR, HDR) can, and 8-bit texels cannot carry it.
     # Above half an 8-bit step only: Blender's sRGB-to-linear on a 16-bit PNG turns 1 into 1.0000001.
     clipped = bool(image.is_float) and bool((pixels[:, :, :3] > 1.0 + 0.5 / 255.0).any())
+    if encoding == "hdr":
+        if clipped:
+            return float_pixels(pixels, min(max_size, MAX_HDR_TEXTURE_SIZE))
+        encoding = "srgb"  # nothing above 1: 8-bit texels carry it, at a quarter of the memory
     # 8-bit sRGB images hold display values; float images (.exr) and non-colour data hold the
     # linear values Blender shades with.
     display = not image.is_float and image.colorspace_settings.name == "sRGB"
