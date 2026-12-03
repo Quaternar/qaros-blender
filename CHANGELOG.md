@@ -17,6 +17,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 - An EXR or other float image on **Emission Color** glows above 1 as in Blender, instead of being
   cut to 1. Such an image takes four times the memory and is averaged down to at most 2048 pixels
   a side; on other inputs, values above 1 are still drawn at 1.
+- A **Normal Map** node's **Strength** carries over: a value other than 1 bends the relief as in
+  Blender, instead of being drawn at 1. A linked Strength is still drawn at 1, with a note.
 
 ### Fixed
 

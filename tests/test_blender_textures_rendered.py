@@ -280,6 +280,44 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertGreater(brightness["-x"], brightness["+x"] + 40, brightness)
         self.assertGreater(brightness["+y"], brightness["-y"] + 40, brightness)
 
+    def test_normal_map_strength_renders_as_the_normal_it_bends_to(self):
+        """A map tilted gently towards the sun at Strength s renders as a map at Strength 1 of the
+        normal Blender bends it to, normalize(N + (n - N) * s): the device applies the sampler's
+        folded transform. The sun grazes the plane, so more tilt towards it is brighter."""
+        if self.support.subtype != "physicallyBased":
+            self.skipTest(f"{BACKEND} has no physically based material")
+
+        def normal_map(rgba, strength):
+            def setup(tree, shader):
+                node = tree.nodes.new("ShaderNodeNormalMap")
+                node.inputs["Strength"].default_value = strength
+                tree.links.new(image_node(tree, uniform(f"Normal {rgba}", rgba)).outputs["Color"], node.inputs["Color"])
+                tree.links.new(node.outputs["Normal"], shader.inputs["Normal"])
+            return setup
+
+        def bent(rgba, strength):
+            n = np.array(rgba[:3]) * 2.0 - 1.0
+            n /= np.linalg.norm(n)
+            flat = np.array((0.0, 0.0, 1.0))
+            bent = flat + (n - flat) * strength
+            return tuple((bent / np.linalg.norm(bent) + 1.0) / 2.0) + (1.0,)
+
+        tilted = (0.4, 0.5, 0.98, 1.0)  # about 12 degrees towards -X, the sun's side
+        for smooth in (False, True):
+            brightness = {}
+            for label, rgba, strength in (("map 1", tilted, 1.0), ("flat", (0.5, 0.5, 1.0, 1.0), 1.0),
+                                          ("s 0", tilted, 0.0), ("s 0.5", tilted, 0.5), ("bent 0.5", bent(tilted, 0.5), 1.0),
+                                          ("s 2", tilted, 2.0), ("bent 2", bent(tilted, 2.0), 1.0)):
+                self.scene(normal_map(rgba, strength), smooth=smooth)
+                brightness[label] = self.centre(self.render())
+            with self.subTest(smooth=smooth):
+                self.assertAlmostEqual(brightness["s 0"], brightness["flat"], delta=3, msg=brightness)
+                self.assertAlmostEqual(brightness["s 0.5"], brightness["bent 0.5"], delta=4, msg=brightness)
+                self.assertAlmostEqual(brightness["s 2"], brightness["bent 2"], delta=4, msg=brightness)
+                self.assertGreater(brightness["s 0.5"], brightness["flat"] + 5, brightness)
+                self.assertGreater(brightness["map 1"], brightness["s 0.5"] + 5, brightness)
+                self.assertGreater(brightness["s 2"], brightness["map 1"] + 5, brightness)
+
     def mirrored_grid(self, rgba, mirroring, smooth=False):
         """16 small planes with one normal-mapped material, so they merge into one chunk: 8 as they are
         on the left (Blender -X), 8 mirrored on the right, by flipping their UV islands in U (`uv`) or

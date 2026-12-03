@@ -229,6 +229,49 @@ class GraphTests(unittest.TestCase):
         texture = self.description().texture("normal")
         self.assertEqual(texture.encoding, "linear")
 
+    def normal_map_strength(self, strength):
+        """The normal TextureReference and warnings with a Normal Map node of `strength`."""
+        normal_map = node(self.material, "ShaderNodeNormalMap")
+        normal_map.inputs["Strength"].default_value = strength
+        link(self.material, image_node(self.material).outputs["Color"], normal_map.inputs["Color"])
+        link(self.material, normal_map.outputs["Normal"], shader(self.material).inputs["Normal"])
+        description = self.description()
+        return description.texture("normal"), description.warnings
+
+    def test_normal_map_strength_bends_the_normal_as_blender_does(self):
+        """Blender: normalize(N + (n - N) * max(strength, 0)), N the tangent frame's (0, 0, 1) and n
+        the texel's unit normal. The device normalises the sampler's 2c - 1."""
+        def unit(v):
+            v = np.asarray(v, dtype=np.float64)
+            return v / np.linalg.norm(v)
+
+        flat = np.array((0.0, 0.0, 1.0))
+        texels = [unit(v) for v in ((0.6, 0.0, 0.8), (-0.3, 0.5, 0.81), (0.0, -0.9, 0.44), (0.0, 0.0, 1.0))]
+        for strength in (0.0, 0.25, 0.5, 2.0, 5.0, -1.0):
+            texture, warnings = self.normal_map_strength(strength)
+            self.assertFalse(warnings, warnings)
+            for n in texels:
+                colour = tuple((n + 1.0) / 2.0) + (1.0,)
+                streamed = unit(np.array(texture.apply(colour)[:3]) * 2.0 - 1.0)
+                blender = unit(flat + (n - flat) * max(strength, 0.0))
+                with self.subTest(strength=strength, n=tuple(n)):
+                    np.testing.assert_allclose(streamed, blender, atol=1e-6)
+
+    def test_normal_map_strength_1_leaves_the_texel_as_it_is(self):
+        texture, warnings = self.normal_map_strength(1.0)
+        self.assertIsNone(texture.out_transform)
+        self.assertIsNone(texture.out_offset)
+        self.assertFalse(warnings)
+
+    def test_a_linked_normal_map_strength_is_drawn_at_1(self):
+        normal_map = node(self.material, "ShaderNodeNormalMap")
+        link(self.material, image_node(self.material).outputs["Color"], normal_map.inputs["Color"])
+        link(self.material, normal_map.outputs["Normal"], shader(self.material).inputs["Normal"])
+        link(self.material, node(self.material, "ShaderNodeValue").outputs[0], normal_map.inputs["Strength"])
+        description = self.description()
+        self.assertIsNone(description.texture("normal").out_transform)
+        self.assertIn("Normal Map Strength is linked; drawn at 1.", description.warnings)
+
     def test_unevaluated_nodes_are_reported_once_each(self):
         value = node(self.material, "ShaderNodeValue")
         link(self.material, value.outputs[0], shader(self.material).inputs["Metallic"])

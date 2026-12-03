@@ -227,10 +227,27 @@ def normal_chain(socket, warnings):
     if node.space != "TANGENT":
         raise Unsupported(f"a Normal Map in {node.space.title()} space; only Tangent space is streamed")
     strength = node.inputs.get("Strength")
-    if strength is not None and (strength.is_linked or abs(strength.default_value - 1.0) > 1e-6):
-        warnings.append("Normal Map strength other than 1 is drawn at 1.")
+    value = 1.0
+    if strength is not None and strength.is_linked:
+        warnings.append("Normal Map Strength is linked; drawn at 1.")
+    elif strength is not None:
+        value = max(0.0, float(strength.default_value))  # Blender clamps it at 0
     inner = colour_chain(node.inputs.get("Color"))
-    return inner, node.uv_map
+    if inner is None or abs(value - 1.0) <= 1e-6:
+        return inner, node.uv_map
+    texture, output, affine = inner
+    return (texture, output, normal_strength(value).after(affine)), node.uv_map
+
+
+def normal_strength(strength):
+    """The Normal Map node's Strength as an Affine on the texel colour c (tangent normal n = 2c - 1).
+
+    Blender bends the shading normal N towards the map's unit normal n by `strength`, then normalises:
+    normalize(N + (n - N) * strength). In tangent space N is (0, 0, 1), so before normalising that is
+    (s nx, s ny, 1 + s (nz - 1)): affine in n, hence in c. The device normalises what the sampler
+    gives, so this is exact for unit-length texels (any normal map baked as one)."""
+    s = strength
+    return Affine(diagonal((s, s, s, 1.0)), (0.5 - 0.5 * s, 0.5 - 0.5 * s, 1.0 - s, 0.0))
 
 
 def vector_chain(texture):

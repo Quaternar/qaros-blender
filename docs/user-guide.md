@@ -251,7 +251,7 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 | **Metallic**, **Roughness** | image **Color**, or one channel through **Separate Color** | yes | yes | no | no |
 | **Alpha** | image **Alpha** (cut-outs, leaves) | yes | yes | no | yes |
 | **Emission Color** | image **Color**; **Emission Strength** multiplies it | yes | yes | no | no |
-| **Normal** | image **Color** (Non-Color) → **Normal Map** (Tangent Space) | yes¹ | yes | no | no |
+| **Normal** | image **Color** (Non-Color) → **Normal Map** (Tangent Space); its **Strength** (a value, not linked) carries over | yes¹ | yes | no | no |
 
 ¹ Needs a QAROS whose VisGL draws normal maps; an older one shows the surface without relief.
 
