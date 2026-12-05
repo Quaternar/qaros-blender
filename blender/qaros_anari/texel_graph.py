@@ -384,6 +384,44 @@ def texel_program(socket, kind):
     return program, builder.leaf
 
 
+def bump_program(height, mapped_colour, params):
+    """(program, Leaf) of a Bump (or a material's displacement drawn as one) for a Normal input:
+    the `height` socket's graph, differentiated per texel into a tangent-space normal map. With
+    `mapped_colour` ((Normal Map Color socket, its Strength) or None) the bump bends that normal map
+    instead of the surface normal; both must read through one UV map and Mapping. `params`
+    (distance, strength, object_space) are completed with the Mapping and the extension here and
+    with the world length of one UV unit by the capture (with_world_per_uv)."""
+    builder = Builder()
+    height_program = builder.socket(height, "v")
+    mapped = None
+    if mapped_colour is not None:
+        socket, strength = mapped_colour
+        mapped = (builder.socket(socket, "c"), strength)
+    if not builder.leaf.images:
+        raise Unsupported("its Height reads no image")
+    _uv_map, in_transform, extension = builder.leaf.read
+    distance, strength, object_space = params
+    jacobian = None if in_transform is None else uv_jacobian(in_transform)
+    return ("bump", (distance, strength, jacobian, extension, object_space, None), height_program, mapped), builder.leaf
+
+
+def uv_jacobian(in_transform):
+    """(a, b, c, d) of the Mapping's UV part: the image is read at (a u + b v, c u + d v) + offset."""
+    m = in_transform  # column-major 4x4
+    return (m[0], m[4], m[1], m[5])
+
+
+def is_bump(program):
+    return isinstance(program, tuple) and bool(program) and program[0] == "bump"
+
+
+def with_world_per_uv(program, length):
+    """A bump program drawn on surfaces where one UV unit spans `length` (world or object units, as
+    its object_space says): its slope per texel becomes a slope per unit of length."""
+    distance, strength, jacobian, extension, object_space, _length = program[1]
+    return ("bump", (distance, strength, jacobian, extension, object_space, length)) + program[2:]
+
+
 def program_images(program):
     """Every image source a program reads."""
     found = set()
@@ -546,6 +584,15 @@ class Evaluator:
             return rgb_to_hsv(self.np, c)[channel]
         return rgb_to_hsl(self.np, c)[channel]
 
+    def op_bump(self, params, height, mapped):
+        np = self.np
+        shape = next(iter(self.texels.values())).shape[:2]
+        heights = np.broadcast_to(np.asarray(self.run(height), dtype=np.float32), shape)
+        colour = None
+        if mapped is not None:
+            colour = np.broadcast_to(np.asarray(self.run(mapped[0]), dtype=np.float32), shape + (3,))
+        return bump_colours(np, heights, colour, None if mapped is None else mapped[1], params)
+
     def op_comb(self, mode, args):
         np = self.np
         a, b, c = (self.run(x) for x in args)
@@ -555,6 +602,69 @@ class Evaluator:
         if mode == "HSV":
             return hsv_to_rgb(np, a, np.clip(b, 0.0, 1.0), c)
         return hsl_to_rgb(np, a, b, c)
+
+
+# np.pad mode giving the texels past an image's edge as the sampler's extension reads them.
+PAD_MODES = {"repeat": "wrap", "mirrorRepeat": "symmetric"}
+
+
+def bump_colours(np, heights, mapped, mapped_strength, params):
+    """A tangent-space normal map (RGB, n * 0.5 + 0.5) from `heights` (rows, columns) over the UV
+    square, as Cycles' Bump node bends the normal: normalize(N - distance * grad h), grad h the
+    height's slope along the surface, then mixed back towards N by `strength`. N is the surface
+    normal, or the normal map `mapped` (RGB colours, its Normal Map `mapped_strength`) it bumps.
+
+    The slope is taken per texel (central differences, past the edges as the extension reads), per
+    UV unit (times the texel count), through the Mapping's UV part (`jacobian`), then per unit of
+    length: divided by the world length of one UV unit (None: 1). Cycles takes it from screen-space
+    derivatives instead, which come to the same on a surface whose UVs are not stretched."""
+    extension = params[3]
+    window = np.pad(np.asarray(heights, dtype=np.float32), ((1, 1), (0, 0)), mode=PAD_MODES.get(extension, "edge"))
+    du, dv = height_slopes(np, window, heights.shape[0], extension)
+    return slopes_to_colours(np, du, dv, mapped, mapped_strength, params)
+
+
+def height_slopes(np, window, rows, extension):
+    """(du, dv): the height's slope per UV unit at the middle rows of `window`, rows of a height
+    image `rows` texels high with one more row above and one below the result's (as the extension
+    reads them past the edges)."""
+    columns = window.shape[1]
+    padded = np.pad(window, ((0, 0), (1, 1)), mode=PAD_MODES.get(extension, "edge"))
+    du = (padded[1:-1, 2:] - padded[1:-1, :-2]) * np.float32(0.5 * columns)
+    dv = (window[2:] - window[:-2]) * np.float32(0.5 * rows)  # row 0 is v = 0
+    return du, dv
+
+
+def slopes_to_colours(np, du, dv, mapped, mapped_strength, params):
+    """bump_colours from the height's slopes per UV unit (height_slopes)."""
+    distance, strength, jacobian, _extension, _object_space, length = params
+    if jacobian is not None:
+        a, b, c, d = jacobian  # the image is read at (a u + b v, c u + d v): chain rule back to u, v
+        du, dv = a * du + c * dv, b * du + d * dv
+    k = np.float32(distance / (length if length else 1.0))
+    if mapped is None:
+        base = np.zeros(du.shape + (3,), dtype=np.float32)
+        base[..., 2] = 1.0
+    else:
+        base = normalized(np, np.asarray(mapped, dtype=np.float32) * 2.0 - 1.0)
+        if mapped_strength is not None and mapped_strength != 1.0:  # Normal Map Strength, as normal_strength
+            flat = np.zeros_like(base)
+            flat[..., 2] = 1.0
+            base = normalized(np, flat + (base - flat) * np.float32(mapped_strength))
+    bumped = base.copy()
+    bumped[..., 0] -= k * du
+    bumped[..., 1] -= k * dv
+    bumped = normalized(np, bumped)
+    if strength != 1.0:
+        bumped = normalized(np, bumped * np.float32(strength) + base * np.float32(1.0 - strength))
+    return bumped * 0.5 + 0.5
+
+
+def normalized(np, vectors):
+    length = np.linalg.norm(vectors, axis=-1, keepdims=True)
+    flat = np.zeros_like(vectors)
+    flat[..., 2] = 1.0
+    return np.where(length > 1e-12, vectors / np.maximum(length, 1e-12), flat)
 
 
 def table_lookup(np, table, f, constant_steps):

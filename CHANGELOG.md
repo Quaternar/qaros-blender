@@ -8,6 +8,14 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Added
+
+- **Bump** and the material's **Displacement** now show relief in QAROS on VisGL and VisRTX: the
+  height image (also through Color Ramp, Math and the other nodes worked out per pixel) becomes a
+  normal map with Blender's strength, distance, invert and Mapping. A Bump over a Normal Map bends
+  that normal map. Displacement shows as Cycles' Bump Only; with Displacement or Both the geometry
+  stays flat, with a note. Before, both were left out and the surface was drawn flat.
+
 ## [0.14.2] - 2026-12-05
 
 ### Fixed

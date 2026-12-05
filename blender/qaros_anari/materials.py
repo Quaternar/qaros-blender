@@ -195,6 +195,14 @@ def material_description(material):
     bake = material.name if getattr(material, "qaros_bake_inputs", False) else None
     textures, reported = principled_textures(node, warnings, bake)
     textures = dict(textures)
+    from .texture_graph import displacement_reference
+
+    # Material Output > Displacement, drawn as a bump over whatever feeds Normal (it includes that).
+    displaced, note = displacement_reference(material, node)
+    if displaced is not None:
+        textures["normal"] = displaced
+    if note is not None:
+        warnings.append(note)
 
     def sink(key):
         """Where a linked input's "is linked" warning goes: nowhere when it was reported already."""

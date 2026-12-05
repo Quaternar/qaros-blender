@@ -15,7 +15,8 @@ Groups (all by default; a group whose requirement is missing is skipped and repo
 |         |                                         | add-on started by --addons alone, Streams to,      |
 |         |                                         | selection outline ids, QAROS tab panels,           |
 |         |                                         | ZIP installed, material nodes evaluated per texel  |
-|         |                                         | and baked with Cycles                              |
+|         |                                         | and baked with Cycles, Bump and Displacement as    |
+|         |                                         | normal maps                                        |
 |         |                                         | from disk and started as the Blender tile does     |
 | device  | Blender and a qaros ANARI device folder | ctypes binding, scene sync, USD scene rendered     |
 
@@ -42,7 +43,7 @@ BLENDER = ["test_blender_panel_replay.py", "test_blender_pointing_scene.py", "te
            "test_blender_addon_launch.py", "test_blender_splats.py",
            "test_blender_targets_scene.py", "test_blender_selection_outline.py", "test_blender_tab.py",
            "test_blender_timer_operators.py", "test_blender_textures.py", "test_blender_texel_graph.py",
-           "test_blender_block_compression.py"]
+           "test_blender_bump.py", "test_blender_block_compression.py"]
 # Plain Python driving Blender processes of its own (--blender).
 BLENDER_DRIVER = ["test_blender_addon_install.py"]
 DEVICE_PYTHON = ["test_blender_addon_binding.py"]

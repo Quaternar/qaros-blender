@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import anari, baking, block_compression, textures
+from . import anari, baking, block_compression, texel_graph, textures
 from .materials import (
     COLOR_KEY_PREFIX,
     FALLBACK_MATERIAL,
@@ -41,6 +41,12 @@ def bpy_images():
     import bpy
 
     return bpy.data.images
+
+
+def bpy_materials():
+    import bpy
+
+    return bpy.data.materials
 
 
 def column_major(matrix):
@@ -266,6 +272,86 @@ def is_wire(part):
 def part_uvs(part):
     """A part's per-vertex UVs, or None: only parts whose material draws an image carry them."""
     return part[4] if len(part) > 4 else None
+
+
+def uv_areas(part):
+    """(surface area, UV area) of a part's triangles, in object space; (0, 0) without UVs."""
+    uvs = part_uvs(part)
+    if uvs is None or part[2].ndim != 2 or part[2].shape[1] != 3 or not len(part[2]):
+        return 0.0, 0.0
+    corners = part[0].astype(np.float64)[part[2]]
+    surface = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1).sum()
+    t = uvs.astype(np.float64)[part[2]]
+    e1, e2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+    return float(surface), float(0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]).sum())
+
+
+def bump_references(description):
+    """The (input key, TextureReference) of `description` whose pixels are a bump (texel_graph)."""
+    return [(name, texture) for name, texture in getattr(description, "textures", ())
+            if texture.source[0] == "derived" and texel_graph.is_bump(texture.source[1])]
+
+
+# A bump's world length per UV unit is rounded to steps of 2^(1/8) (9 %): slight scaling of an object
+# does not evaluate its material's images again.
+UV_SCALE_STEPS = 8
+# Meshes sharing a bumped material whose UV densities differ more than this get a note.
+UV_SCALE_SPREAD = 1.25
+
+
+def rounded_scale(length):
+    if not length or not math.isfinite(length):
+        return None
+    return 2.0 ** (round(math.log2(length) * UV_SCALE_STEPS) / UV_SCALE_STEPS)
+
+
+def area_scale(transform):
+    """How a column-major transform scales areas: |det|^(2/3) of its 3x3 (exact for a uniform scale)."""
+    m = np.asarray(transform, dtype=np.float64).reshape(4, 4)[:3, :3]
+    return abs(float(np.linalg.det(m))) ** (2.0 / 3.0)
+
+
+def uv_scales(meshes, instances, keys, areas_of):
+    """material key -> ((world, object) length of one UV unit, spread): over every instance of a mesh
+    drawing it, area-weighted; spread is the ratio of the densest to the sparsest mesh's density."""
+    sums = {}
+    for name, transform in instances:
+        parts = meshes.get(name)
+        if not parts:
+            continue
+        factor = area_scale(transform)
+        for key, (surface, uv) in areas_of(name, parts).items():
+            if key not in keys or uv <= 0.0 or surface <= 0.0:
+                continue
+            entry = sums.setdefault(key, [0.0, 0.0, 0.0, []])
+            entry[0] += surface * factor
+            entry[1] += surface
+            entry[2] += uv
+            entry[3].append(math.sqrt(surface * factor / uv))
+    return {key: ((math.sqrt(world / total), math.sqrt(objects / total)), max(lengths) / min(lengths))
+            for key, (world, objects, total, lengths) in sums.items()}
+
+
+def with_uv_scales(description, scales):
+    """`description` with each bump drawn at `scales` ((world, object) length of one UV unit, or
+    None), and a note when its meshes' UV densities differ."""
+    lengths, spread = scales if scales is not None else ((None, None), 1.0)
+    textures_ = []
+    for name, texture in description.textures:
+        if texture.source[0] == "derived" and texel_graph.is_bump(texture.source[1]):
+            program = texture.source[1]
+            length = rounded_scale(lengths[1] if program[1][4] else lengths[0])
+            texture = dataclasses.replace(
+                texture, source=("derived", texel_graph.with_world_per_uv(program, length)) + texture.source[2:])
+        textures_.append((name, texture))
+    warnings = description.warnings
+    if spread > UV_SCALE_SPREAD and UV_SPREAD_NOTE not in warnings:
+        warnings = warnings + (UV_SPREAD_NOTE,)
+    return dataclasses.replace(description, textures=tuple(textures_), warnings=warnings)
+
+
+UV_SPREAD_NOTE = ("Bump is drawn at the average UV density of the meshes using this material; on meshes "
+                  "whose UVs are denser or sparser it is drawn weaker or stronger than in Blender.")
 
 
 def part_tangents(part):
@@ -547,6 +633,8 @@ class SceneCapture:
         self.max_texture_size = textures.MAX_TEXTURE_SIZE  # Texture size preference: longer side, texels
         self.bakes = baking.BakeQueue()  # Cycles bakes asked for by materials (baking.py)
         self.bake_size = baking.DEFAULT_BAKE_SIZE  # Bake size preference: square, texels
+        self.bump_scales = {}  # bumped material key -> the UV scales its bumps were last drawn at
+        self.part_areas = {}  # object name -> (its parts, {material key: (surface, UV area)})
 
     def capture(self, depsgraph, dirty_objects, full, materials=None):
         """`dirty_objects`: names whose evaluated geometry may have changed. `materials`: plain
@@ -599,6 +687,8 @@ class SceneCapture:
                     snapshot.lights.append(light)
         self.unstreamed = unstreamed
         self.meshes = {name: parts for name, parts in self.meshes.items() if name in seen}
+        self.part_areas = {name: areas for name, areas in self.part_areas.items() if name in seen}
+        self.apply_bump_scales(snapshot)
         if self.shading.scene_world:
             snapshot.environment = self.capture_environment(depsgraph.scene)
         else:
@@ -618,6 +708,38 @@ class SceneCapture:
         used_keys = {part[3] for parts in self.meshes.values() if parts for part in parts}
         self.diagnostics.update(self.materials, used_keys, self.material_support)
         return snapshot
+
+    def mesh_areas(self, name, parts):
+        """{material key: (surface, UV area)} of an object's parts, object space, kept per parts."""
+        cached = self.part_areas.get(name)
+        if cached is not None and cached[0] is parts:
+            return cached[1]
+        areas = {}
+        for part in parts:
+            surface, uv = uv_areas(part)
+            total = areas.get(part[3], (0.0, 0.0))
+            areas[part[3]] = (total[0] + surface, total[1] + uv)
+        self.part_areas[name] = (parts, areas)
+        return areas
+
+    def apply_bump_scales(self, snapshot):
+        """Gives every bumped material the length of one UV unit on the meshes drawing it (a bump's
+        slope is per unit of length, its image per UV unit). A material described in this capture
+        takes it now; one whose meshes were scaled or changed since is described again."""
+        bumped = {key for key, description in list(self.materials.items()) + list(snapshot.materials.items())
+                  if bump_references(description)}
+        if not bumped:
+            return
+        scales = uv_scales(self.meshes, snapshot.instances, bumped, self.mesh_areas)
+        for key in bumped:
+            scale = scales.get(key)
+            drawn = None if scale is None else (tuple(rounded_scale(v) for v in scale[0]), scale[1] > UV_SCALE_SPREAD)
+            description = snapshot.materials.get(key)
+            if description is None and self.bump_scales.get(key) != drawn:
+                description = material_description(bpy_materials().get(key)) if key in bpy_materials() else None
+            if description is not None and bump_references(description):
+                snapshot.materials[key] = with_uv_scales(description, scale)
+            self.bump_scales[key] = drawn
 
     def invalidate_images(self, names):
         """Images Blender changed (painted, reloaded): their pixels, and the derived textures and

@@ -414,6 +414,9 @@ def resolved_pixels(program, texels, shape, extension, encoding, max_size, borde
 
     readers = {source: band_reader(raw, interpolation, shape, extension, max_size)
                for source, (raw, interpolation) in texels.items()}
+    if texel_graph.is_bump(program):
+        linear = bump_pixels(program, readers, shape, extension, threads)
+        return encoded_linear(linear, False, encoding, max_size, border, threads)
     linear = np.empty(tuple(shape) + (4,), dtype=np.float32)
 
     def evaluate_band(start, stop):
@@ -424,6 +427,44 @@ def resolved_pixels(program, texels, shape, extension, encoding, max_size, borde
 
     clipped = any(in_bands(shape[0], evaluate_band, threads))
     return encoded_linear(linear, clipped, encoding, max_size, border, threads)
+
+
+def banded(program, readers, shape, threads):
+    """A per-texel `program` over the images `readers` give (band_reader), band by band: (rows,
+    columns) for a value, (rows, columns, 3) for a colour."""
+    from . import texel_graph
+
+    bands = {}
+
+    def evaluate_band(start, stop):
+        band = {source: read(start, stop) for source, read in readers.items()}
+        bands[start] = np.nan_to_num(texel_graph.evaluate(program, band), nan=0.0, posinf=HDR_LIMIT, neginf=0.0)
+
+    in_bands(shape[0], evaluate_band, threads)
+    return np.concatenate([bands[start] for start in sorted(bands)], axis=0)
+
+
+def bump_pixels(program, readers, shape, extension, threads):
+    """A bump program's normal map (linear RGBA): its height, and the normal map it bends, evaluated
+    band by band; then each band's slopes from its rows and one row either side."""
+    from . import texel_graph
+
+    _tag, params, height, mapped = program
+    heights = banded(height, readers, shape, threads)
+    colours = None if mapped is None else banded(mapped[0], readers, shape, threads)
+    rows = shape[0]
+    linear = np.empty(tuple(shape) + (4,), dtype=np.float32)
+    linear[..., 3] = 1.0
+
+    def bump_band(start, stop):
+        window = heights[wrapped(np.arange(start - 1, stop + 1), rows, extension)]
+        du, dv = texel_graph.height_slopes(np, window, rows, extension)
+        mapped_band = None if colours is None else colours[start:stop]
+        linear[start:stop, :, :3] = texel_graph.slopes_to_colours(
+            np, du, dv, mapped_band, None if mapped is None else mapped[1], params)
+
+    in_bands(rows, bump_band, threads)
+    return linear
 
 
 def derived_pixels(texture, images, max_size=MAX_TEXTURE_SIZE):

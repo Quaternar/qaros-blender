@@ -19,7 +19,12 @@ reads are the ones that fit that form exactly:
 Anything else is not repeated by the sampler. The input then streams a texture of its own:
 the graph evaluated per texel when it reads only UV-mapped images (texel_graph.py), else, when the
 material opts in, a Cycles bake (baking.py); failing both it keeps its constant fallback and the
-reason is reported."""
+reason is reported.
+
+A Bump into Normal, and the Material Output's Displacement, stream as a derived normal map: the
+height graph evaluated per texel and differentiated (texel_graph.bump_program). Its slope is per
+unit of length, so the capture completes it with the length one UV unit covers on the material's
+meshes (sync.with_uv_scales)."""
 from dataclasses import dataclass
 import math
 
@@ -396,8 +401,10 @@ def normal_chain(socket, warnings):
     if found is None:
         return None, ""
     node, _output = found
+    if node.type == "BUMP":
+        raise Unsupported("a Bump is evaluated per texel")  # derived_reference follows it
     if node.type != "NORMAL_MAP":
-        raise Unsupported(f"{node.bl_label} into Normal is not evaluated; only a Normal Map node is")
+        raise Unsupported(f"{node.bl_label} into Normal is not evaluated; only a Normal Map or a Bump node is")
     if node.space != "TANGENT":
         raise Unsupported(f"a Normal Map in {node.space.title()} space; only Tangent space is streamed")
     strength = node.inputs.get("Strength")
@@ -484,6 +491,8 @@ def derived_reference(key, socket, kind, encoding):
     uv_override = ""
     if kind == "normal":
         found = upstream(socket)
+        if found is not None and found[0].type == "BUMP":
+            return bump_node_reference(found[0])
         if found is None or found[0].type != "NORMAL_MAP" or found[0].space != "TANGENT":
             raise Unsupported("only a tangent-space Normal Map into Normal is evaluated")
         node = found[0]
@@ -504,6 +513,135 @@ def derived_reference(key, socket, kind, encoding):
         out_transform=None if strength is None else column_major(strength.matrix),
         out_offset=None if strength is None else strength.offset,
     )
+
+
+def constant_input_value(node, name):
+    socket = node.inputs.get(name)
+    if socket is None:
+        raise Unsupported(f"{node.bl_label} has no {name}")
+    if socket.is_linked:
+        raise Unsupported(f"a {node.bl_label} with a linked {name}")
+    value = float(socket.default_value)
+    if not math.isfinite(value):
+        raise Unsupported(f"a {node.bl_label} whose {name} is not finite")
+    return value
+
+
+def mapped_normal(socket):
+    """(Normal Map Color socket, Strength, its UV map) feeding the vector `socket` a bump bends, or
+    None when it is unlinked (the surface normal)."""
+    found = upstream(socket)
+    if found is None:
+        return None
+    node = found[0]
+    if node.type == "BUMP":
+        raise Unsupported("a Bump on a Bump is not followed")
+    if node.type != "NORMAL_MAP" or node.space != "TANGENT":
+        raise Unsupported(f"a Bump on {node.bl_label}; only a Normal Map in Tangent space under it is followed")
+    return node.inputs["Color"], max(0.0, constant_input_value(node, "Strength")), node.uv_map
+
+
+def bump_reference(height, distance, strength, normal, object_space=False):
+    """A derived TextureReference for a Normal input: the `height` socket's slopes bending the
+    normal map feeding `normal` (a vector socket, unlinked: the surface normal). Unsupported when
+    the height reads no image, or the two read through different UV maps or Mappings."""
+    from .texel_graph import bump_program
+
+    mapped = mapped_normal(normal) if normal is not None else None
+    program, leaf = bump_program(height, None if mapped is None else mapped[:2],
+                                 (distance, max(0.0, strength), object_space))
+    uv_map, in_transform, extension = leaf.read
+    return TextureReference(
+        source=("derived", program, tuple(sorted(leaf.images.items()))),
+        uv_map=uv_map or ("" if mapped is None else mapped[2]),
+        interpolation="linear" if "linear" in leaf.images.values() else "nearest",
+        extension=extension,
+        encoding="linear",
+        in_transform=in_transform,
+    )
+
+
+def bump_node_reference(node):
+    """A Bump node into Normal. Cycles bends by Distance, negated when Invert is on (Filter Width
+    only sets its screen-space step, which the per-texel slope does not take)."""
+    distance = constant_input_value(node, "Distance") * (-1.0 if node.invert else 1.0)
+    return bump_reference(node.inputs["Height"], distance, constant_input_value(node, "Strength"),
+                          node.inputs.get("Normal"))
+
+
+def is_flat_bump(node):
+    """A Bump that bends nothing: no Height, or Strength or Distance 0 while unlinked."""
+    if node.type != "BUMP":
+        return False
+    if not node.inputs["Height"].is_linked:
+        return True
+    return any(not node.inputs[name].is_linked and float(node.inputs[name].default_value) == 0.0
+               for name in ("Strength", "Distance"))
+
+
+def through_flat_bumps(socket):
+    """`socket`, or the Normal under every Bump feeding it that bends nothing: those are what they
+    are given."""
+    seen = 0
+    while socket is not None and seen < 32:
+        found = upstream(socket)
+        if found is None or not is_flat_bump(found[0]):
+            return socket
+        socket = found[0].inputs.get("Normal")
+        seen += 1
+    return socket
+
+
+def material_output(tree):
+    """The one active Material Output for All, or None."""
+    outputs = [node for node in tree.nodes
+               if node.type == "OUTPUT_MATERIAL" and node.is_active_output and node.target == "ALL"]
+    return outputs[0] if len(outputs) == 1 else None
+
+
+def displacement_method(material):
+    method = getattr(material, "displacement_method", None)
+    if method is None:  # before Blender 4.1 it was a Cycles setting
+        method = getattr(getattr(material, "cycles", None), "displacement_method", "BUMP")
+    return method
+
+
+def displacement_reference(material, shader):
+    """(TextureReference for Normal or None, warning or None): the Material Output's Displacement
+    drawn as Cycles draws it in Bump Only, a bump of its Height by its Scale, when nothing feeds the
+    Principled Normal (a Normal Map there hides it in Cycles too). Displacement and Both move the
+    geometry too, which the stream does not."""
+    output = material_output(material.node_tree)
+    socket = None if output is None else output.inputs.get("Displacement")
+    if socket is None or not socket.is_linked:
+        return None, None
+    try:
+        found = upstream(socket)
+        if found is None:
+            return None, None
+        node = found[0]
+        if node.type != "DISPLACEMENT":
+            raise Unsupported(f"{node.bl_label} into Displacement is not streamed; only a Displacement node is")
+        if node.inputs["Normal"].is_linked:
+            raise Unsupported("a Displacement with a linked Normal")
+        if not node.inputs["Height"].is_linked:
+            return None, None  # a constant height moves the surface, it does not bend its normal
+        normal = through_flat_bumps(shader.inputs.get("Normal"))
+        if normal is not None and normal.is_linked:
+            found = upstream(normal)
+            if found is not None and found[0].type == "NORMAL_MAP":
+                # Cycles builds a Normal Map's normal from the mesh's own, not the displaced one: the
+                # displacement does not show where a Normal Map feeds Normal.
+                return None, None
+            raise Unsupported(f"it is not combined with the {found[0].bl_label} feeding Normal")
+        reference = bump_reference(node.inputs["Height"], constant_input_value(node, "Scale"), 1.0, None,
+                                   object_space=node.space == "OBJECT")
+    except Unsupported as reason:
+        return None, f"Displacement is linked; {reason}; the surface is drawn without it."
+    if displacement_method(material) != "BUMP":
+        return reference, ("Displacement is drawn as a bump only (Bump Only); the geometry is not displaced. "
+                           "A Displace modifier displaces it.")
+    return reference, None
 
 
 def baked_reference(key, socket, encoding, material_name):
@@ -552,6 +690,8 @@ def principled_textures(shader, warnings, bake=None):
     reported = set()
     for key, socket_name, encoding, kind in INPUTS:
         socket = shader.inputs.get(socket_name)
+        if kind == "normal":
+            socket = through_flat_bumps(socket)
         if socket is None or not socket.is_linked:
             continue
         uv_override = ""

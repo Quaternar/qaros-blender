@@ -569,6 +569,45 @@ class RenderedTextureTests(unittest.TestCase):
                 self.assertGreater(brightness["map 1"], brightness["s 0.5"] + 5, brightness)
                 self.assertGreater(brightness["s 2"], brightness["map 1"] + 5, brightness)
 
+    def test_bump_renders_as_the_normal_map_of_its_slope(self):
+        """A Bump on a height rising evenly along U (Extend) bends the 2 m plane's normal by the
+        slope per metre, Distance x 1 / 2: it renders as a uniform normal map of that tilt."""
+        if self.support.subtype != "physicallyBased":
+            self.skipTest(f"{BACKEND} has no physically based material")
+        distance = 0.4
+
+        def ramp():
+            img = bpy.data.images.new("Ramp", 64, 8, alpha=True, float_buffer=True)
+            img.colorspace_settings.name = "Non-Color"
+            pixels = np.ones((8, 64, 4), dtype=np.float32)
+            pixels[..., :3] = ((np.arange(64) + 0.5) / 64)[None, :, None]
+            img.pixels.foreach_set(pixels.ravel())
+            return img
+
+        def bumped(tree, shader):
+            node = image_node(tree, ramp())
+            node.extension = "EXTEND"
+            bump = tree.nodes.new("ShaderNodeBump")
+            bump.inputs["Distance"].default_value = distance
+            tree.links.new(node.outputs["Color"], bump.inputs["Height"])
+            tree.links.new(bump.outputs["Normal"], shader.inputs["Normal"])
+
+        n = np.array((-distance / 2.0, 0.0, 1.0))
+        n /= np.linalg.norm(n)
+
+        def mapped(tree, shader):
+            node = tree.nodes.new("ShaderNodeNormalMap")
+            rgba = tuple(n * 0.5 + 0.5) + (1.0,)
+            tree.links.new(image_node(tree, uniform("Tilted", rgba)).outputs["Color"], node.inputs["Color"])
+            tree.links.new(node.outputs["Normal"], shader.inputs["Normal"])
+
+        brightness = {}
+        for label, setup in (("bump", bumped), ("normal map", mapped), ("flat", lambda tree, shader: None)):
+            self.scene(setup)
+            brightness[label] = self.centre(self.render())
+        self.assertAlmostEqual(brightness["bump"], brightness["normal map"], delta=4, msg=brightness)
+        self.assertGreater(brightness["bump"], brightness["flat"] + 10, brightness)
+
     def mirrored_grid(self, rgba, mirroring, smooth=False):
         """16 small planes with one normal-mapped material, so they merge into one chunk: 8 as they are
         on the left (Blender -X), 8 mirrored on the right, by flipping their UV islands in U (`uv`) or
