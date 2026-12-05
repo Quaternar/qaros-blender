@@ -207,9 +207,42 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertGreater(brightness["level 0.5"], brightness["level 0"] + 20, brightness)
         self.assertGreater(brightness["level 1"], brightness["level 0.5"] + 10, brightness)
         self.assertAlmostEqual(brightness["ior 1"], brightness["level 0"], delta=3, msg=brightness)
-        if BACKEND == "visrtx":  # VisGL has no specularColor
+        if self.draws_lobes():  # a VisGL before VISGL_PBR_LOBES ignores specularColor
             red = colour["red tint"]
             self.assertGreater(red[0], red[1] + 20, colour)
+
+    def draws_lobes(self):
+        """Whether the backend draws specularColor, clearcoat and sheen: VisRTX, and VisGL from the
+        QAROS build that lists VISGL_PBR_LOBES."""
+        backend = self.device.property_string("qar.backend")
+        return backend == "visrtx" or (backend == "visgl" and sync.VISGL_PBR_LOBES in self.device.extensions())
+
+    def test_coat_and_sheen_change_the_render(self):
+        """Coat Weight adds a glossy highlight under a sun from behind the camera; Sheen Tint adds its
+        colour under a grazing sun, on a dark rough base."""
+        if self.support.subtype != "physicallyBased" or not self.draws_lobes():
+            self.skipTest(f"{BACKEND} draws no coat or sheen")
+
+        def base(coat=0.0, sheen=0.0):
+            def setup(tree, shader):
+                shader.inputs["Base Color"].default_value = (0.2, 0.2, 0.2, 1.0)
+                shader.inputs["Roughness"].default_value = 1.0
+                shader.inputs["Coat Weight"].default_value = coat
+                shader.inputs["Coat Roughness"].default_value = 0.3
+                shader.inputs["Sheen Weight"].default_value = sheen
+                shader.inputs["Sheen Tint"].default_value = (1.0, 0.0, 0.0, 1.0)
+                shader.inputs["Sheen Roughness"].default_value = 1.0
+            return setup
+
+        head_on = (math.radians(90), 0.0, 0.0)
+        brightness = {}
+        for label, setup in (("bare", base()), ("coated", base(coat=1.0))):
+            self.scene(setup, head_on)
+            brightness[label] = self.centre(self.render())
+        self.assertGreater(brightness["coated"], brightness["bare"] + 20, brightness)
+        self.scene(base(sheen=1.0))
+        red, _green, blue = self.render()[24:40, 24:40, :3].mean(axis=(0, 1))
+        self.assertGreater(red, blue + 15, (red, blue))
 
     def value_pair(self, socket, value, metallic):
         """(rendered with the value as an image, rendered with it as a constant)."""

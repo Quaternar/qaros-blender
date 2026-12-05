@@ -659,7 +659,9 @@ class SceneCapture:
                     changes["base_color"] = tuple(max(0.0, v) for v in average[:3])
                 elif name == "emission":
                     changes["emission_color"] = tuple(max(0.0, v) for v in average[:3])
-                elif name in ("metallic", "roughness", "opacity"):
+                elif name == "sheen_tint":
+                    changes["sheen_tint"] = tuple(max(0.0, v) for v in average[:3])
+                elif name in ("metallic", "roughness", "opacity", "coat_weight", "coat_roughness", "sheen_roughness"):
                     changes[name] = min(1.0, max(0.0, average[0]))
                 if identity not in self.sent_textures:
                     snapshot.textures[identity] = pixels
@@ -777,6 +779,18 @@ def normal_map_reason(backend, extensions):
     return None
 
 
+VISGL_PBR_LOBES = "ANARI_VISGL_PBR_LOBES"
+
+
+def pbr_lobes_reason(backend, extensions):
+    """Why `backend` draws no coat or sheen although it advertises clearcoat and sheenColor, or
+    None. VisGL took the parameters and ignored them until the QAROS build that lists
+    VISGL_PBR_LOBES."""
+    if backend == "visgl" and VISGL_PBR_LOBES not in extensions:
+        return "This QAROS draws no coat or sheen on VisGL; update QAROS or use VisRTX"
+    return None
+
+
 def renderer_material_support(matte_only, support):
     """`support` narrowed to the matte model when `matte_only` gives a reason and the backend has
     one; otherwise unchanged."""
@@ -804,6 +818,7 @@ class SceneMirror:
         self.material_support = renderer_material_support(matte_only, device.material_support())
         extensions = device.extensions()
         self.material_support.normal_map_reason = normal_map_reason(backend, extensions)
+        self.material_support.pbr_lobes_reason = pbr_lobes_reason(backend, extensions)
         # Compress textures preference, where the device takes BC7 and BC6H blocks: images go as
         # compressedImage2D samplers, a quarter (BC7) or a sixteenth (BC6H) of the memory.
         self.compress_textures = compress_textures and block_compression.supported(extensions, backend)
@@ -1000,6 +1015,10 @@ class SceneMirror:
             "roughness": (anari.FLOAT32, description.roughness),
             "opacity": (anari.FLOAT32, description.opacity),
             "emissive": (anari.FLOAT32_VEC3, description.emissive),
+            "clearcoat": (anari.FLOAT32, description.coat_weight),
+            "clearcoatRoughness": (anari.FLOAT32, description.coat_roughness),
+            "sheenColor": (anari.FLOAT32_VEC3, description.sheen_color),
+            "sheenRoughness": (anari.FLOAT32, description.sheen_roughness),
         }
         resolved = []
         for name, data_type, value in parameters:

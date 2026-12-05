@@ -8,6 +8,14 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Added
+
+- **Coat** and **Sheen** stream: Coat Weight and Coat Roughness, Sheen Weight × Sheen Tint and Sheen
+  Roughness, as constants or images, on VisRTX and on VisGL (QAROS 0.10.0 or newer; with an older
+  QAROS **Diagnostics** says they are not drawn). Coat Tint and Coat IOR are not streamed: the coat
+  is clear at IOR 1.5, with a note.
+- **Specular Tint** now shows on VisGL too (QAROS 0.10.0 or newer).
+
 ## [0.10.0] - 2026-12-05
 
 ### Added

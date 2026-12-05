@@ -142,6 +142,8 @@ class MaterialSupport:
         self.image_samplers = image_samplers
         # Why an advertised `normal` sampler draws nothing on this backend (an older VisGL), or None.
         self.normal_map_reason = None
+        # Why advertised clearcoat and sheen parameters draw nothing (an older VisGL), or None.
+        self.pbr_lobes_reason = None
 
     def supports(self, name, data_type):
         return (name, data_type) in self.parameters

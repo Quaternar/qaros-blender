@@ -1191,6 +1191,123 @@ class TangentTests(unittest.TestCase):
         np.testing.assert_allclose(mirrored[:, 3], [-1, -1, -1])
 
 
+LOBES = (("clearcoat", anari.FLOAT32), ("clearcoatRoughness", anari.FLOAT32),
+         ("sheenColor", anari.FLOAT32_VEC3), ("sheenRoughness", anari.FLOAT32))
+
+
+def lobe_device(extensions=()):
+    """A TextureDevice that also advertises clearcoat and sheen, constant and sampled, as VisGL and
+    VisRTX do."""
+    device = TextureDevice(extensions=extensions)
+    sampled = tuple((name, anari.SAMPLER) for name, _type in LOBES)
+    device.support = anari.MaterialSupport(
+        "physicallyBased", tuple(device.support.parameters) + LOBES + sampled, ("opaque", "blend"),
+        image_samplers=True,
+    )
+    return device
+
+
+class CoatSheenTests(unittest.TestCase):
+    """Principled Coat and Sheen: Coat Weight and Roughness go as clearcoat and clearcoatRoughness,
+    Sheen Weight x Tint as sheenColor and Sheen Roughness as sheenRoughness, images on them as
+    samplers. A VisGL before the QAROS build that lists VISGL_PBR_LOBES draws neither."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.material = bpy.data.materials.new("Lobes")
+        blender_support.enable_nodes(self.material)
+        self.shader = shader(self.material)
+
+    def link_image(self, socket, img):
+        texture = node(self.material, "ShaderNodeTexImage")
+        texture.image = img
+        link(self.material, texture.outputs["Color"], self.shader.inputs[socket])
+
+    def apply(self, device, backend="visgl"):
+        plane("P", self.material)
+        bpy.context.view_layer.update()
+        mirror = sync.SceneMirror(device, backend)
+        mirror.apply(sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        (material,) = device.of_kind("Material")
+        return mirror, device.objects[material]
+
+    def test_the_description_reads_coat_and_sheen(self):
+        self.shader.inputs["Coat Weight"].default_value = 0.7
+        self.shader.inputs["Coat Roughness"].default_value = 0.2
+        self.shader.inputs["Sheen Weight"].default_value = 0.5
+        self.shader.inputs["Sheen Tint"].default_value = (1.0, 0.5, 0.0, 1.0)
+        self.shader.inputs["Sheen Roughness"].default_value = 0.3
+        description = materials.material_description(self.material)
+        self.assertAlmostEqual(description.coat_weight, 0.7, places=5)
+        self.assertAlmostEqual(description.coat_roughness, 0.2, places=5)
+        np.testing.assert_allclose(description.sheen_color, (0.5, 0.25, 0.0), atol=1e-6)
+        self.assertAlmostEqual(description.sheen_roughness, 0.3, places=5)
+        self.assertFalse(description.warnings)
+
+    def test_a_tinted_coat_or_another_coat_ior_is_drawn_clear_with_a_note(self):
+        self.shader.inputs["Coat Weight"].default_value = 1.0
+        self.shader.inputs["Coat IOR"].default_value = 1.8
+        warnings = materials.material_description(self.material).warnings
+        self.assertTrue(any("Coat IOR" in w for w in warnings), warnings)
+        self.shader.inputs["Coat Weight"].default_value = 0.0
+        self.assertFalse(materials.material_description(self.material).warnings, "no coat, no note")
+
+    def test_images_without_their_weight_are_left_out(self):
+        self.link_image("Coat Roughness", image("Rough"))
+        self.link_image("Sheen Tint", image("Tint"))
+        description = materials.material_description(self.material)
+        self.assertIsNone(description.texture("coat_roughness"))
+        self.assertIsNone(description.texture("sheen_tint"))
+
+    def test_the_sheen_weight_goes_into_the_tint_image(self):
+        self.shader.inputs["Sheen Weight"].default_value = 0.5
+        self.link_image("Sheen Tint", image("Tint"))
+        description = materials.material_description(self.material)
+        texture = description.texture("sheen_tint")
+        self.assertIsNotNone(texture)
+        self.assertEqual(description.sheen_weight, 1.0)
+        np.testing.assert_allclose(rows_of(texture.out_transform)[0][0], 0.5, atol=1e-6)
+
+    def test_visgl_with_the_extension_draws_coat_and_sheen(self):
+        self.shader.inputs["Coat Weight"].default_value = 0.8
+        self.shader.inputs["Sheen Weight"].default_value = 1.0
+        self.link_image("Sheen Tint", image("Tint", colours=(RED, RED)))
+        _mirror, material = self.apply(lobe_device(("ANARI_KHR_GEOMETRY_TRIANGLE", sync.VISGL_PBR_LOBES)))
+        self.assertAlmostEqual(material["parameters"]["clearcoat"], 0.8, places=5)
+        self.assertEqual(material["types"]["clearcoatRoughness"], anari.FLOAT32)
+        self.assertEqual(material["types"]["sheenColor"], anari.SAMPLER)
+        self.assertEqual(material["types"]["sheenRoughness"], anari.FLOAT32)
+
+    def test_an_older_visgl_gets_constants_and_a_note(self):
+        self.shader.inputs["Sheen Weight"].default_value = 1.0
+        self.link_image("Sheen Tint", image("Tint", colours=(RED, RED)))
+        mirror, material = self.apply(lobe_device(("ANARI_KHR_GEOMETRY_TRIANGLE",)))
+        self.assertEqual(material["types"]["sheenColor"], anari.FLOAT32_VEC3)
+        np.testing.assert_allclose(material["parameters"]["sheenColor"], (1.0, 0.0, 0.0), atol=1e-3)
+        _support, _parameters, warnings = materials.material_export(
+            materials.material_description(self.material), mirror.material_support
+        )
+        self.assertTrue(any("update QAROS" in w and "Sheen is not drawn" in w for w in warnings), warnings)
+
+    def test_a_coat_weight_image_averages_into_the_constant(self):
+        grey = (0.25, 0.25, 0.25, 1.0)
+        weight = image("Weight", colours=(grey, grey))
+        # Data, as Blender marks a weight map; the switch regenerates the image, so fill it after.
+        weight.colorspace_settings.name = "Non-Color"
+        weight.pixels.foreach_set(np.tile(np.array(grey, dtype=np.float32), 8 * 4))
+        self.link_image("Coat Weight", weight)
+        _mirror, material = self.apply(lobe_device(), backend="visrtx")
+        self.assertEqual(material["types"]["clearcoat"], anari.SAMPLER)
+        snapshot = sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True)
+        self.assertAlmostEqual(snapshot.materials["Lobes"].coat_weight, 0.25, delta=0.01)
+
+    def test_the_extension_matters_only_on_visgl(self):
+        self.assertIsNone(sync.pbr_lobes_reason("visrtx", ()))
+        self.assertIsNone(sync.pbr_lobes_reason(None, ()))
+        self.assertIsNone(sync.pbr_lobes_reason("visgl", (sync.VISGL_PBR_LOBES,)))
+        self.assertIsNotNone(sync.pbr_lobes_reason("visgl", ()))
+
+
 if __name__ == "__main__":
     result = unittest.main(argv=[sys.argv[0]], exit=False).result
     sys.exit(0 if result.wasSuccessful() else 1)

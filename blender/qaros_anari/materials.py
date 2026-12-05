@@ -27,6 +27,18 @@ class MaterialDescription:
     ior: float = 1.5
     specular_level: float = 0.5
     specular_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    # Principled Coat Weight and Coat Roughness (ANARI clearcoat), Sheen Weight, Sheen Tint and Sheen
+    # Roughness (ANARI sheenColor = weight x tint, sheenRoughness). A textured Sheen Tint carries the
+    # weight in its sampler, and sheen_weight is then 1.
+    coat_weight: float = 0.0
+    coat_roughness: float = 0.03
+    sheen_weight: float = 0.0
+    sheen_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    sheen_roughness: float = 0.5
+
+    @property
+    def sheen_color(self):
+        return tuple(component * self.sheen_weight for component in self.sheen_tint)
 
     @property
     def emissive(self):
@@ -80,8 +92,8 @@ def scalar_input(node, name, fallback, warnings, fallback_label, maximum=None):
 def reflection_ior(ior, level):
     """The IOR that reflects as Blender's Principled shader does at normal incidence: F0 of `ior`,
     scaled by 2 x Specular IOR Level (`level`; 0.5 leaves it, 0 removes the reflection), turned back
-    into an IOR as Cycles does. VisGL reads only `ior`; VisRTX multiplies it with `specular` and
-    `specularColor`, so the level goes into the IOR for both."""
+    into an IOR as Cycles does. The level goes into the IOR, not into `specular`: ANARI's `specular`
+    also scales the reflection at grazing angles, which Blender's level leaves."""
     f0 = ((ior - 1.0) / (ior + 1.0)) ** 2 * 2.0 * level
     root = math.sqrt(min(max(f0, 0.0), 0.99))
     return (1.0 + root) / (1.0 - root)
@@ -94,6 +106,22 @@ def specular_tint(node, warnings):
         return (1.0, 1.0, 1.0)
     return tuple(max(0.0, float(v)) for v in constant_input(node, "Specular Tint", (1.0, 1.0, 1.0, 1.0), warnings,
                                                              "white"))[:3]
+
+
+def colour_input(node, name, fallback, warnings, fallback_label):
+    """An RGBA input's colour, negative channels clamped to 0."""
+    return tuple(max(0.0, float(v)) for v in constant_input(node, name, fallback + (1.0,), warnings,
+                                                             fallback_label))[:3]
+
+
+def coat_note(node):
+    """The warning for a coat ANARI cannot draw as set (its clearcoat is clear, at IOR 1.5), or None."""
+    ior, tint = node.inputs.get("Coat IOR"), node.inputs.get("Coat Tint")
+    tinted = tint is not None and (tint.is_linked or tuple(tint.default_value)[:3] != (1.0, 1.0, 1.0))
+    other_ior = ior is not None and (ior.is_linked or abs(ior.default_value - 1.5) > 1e-6)
+    if tinted or other_ior:
+        return "Coat Tint and Coat IOR have no ANARI counterpart; the coat is drawn clear at IOR 1.5."
+    return None
 
 
 def principled_shader(tree):
@@ -190,6 +218,22 @@ def material_description(material):
         socket = node.inputs.get("Emission Color")
         if socket is not None and socket.is_linked:
             emission_color, emission_strength = (0.0, 0.0, 0.0), 0.0
+    coat_weight = scalar_input(node, "Coat Weight", 0.0, sink("coat_weight"), "no coat", 1.0)
+    coat_roughness = scalar_input(node, "Coat Roughness", 0.03, sink("coat_roughness"), "roughness 0.03", 1.0)
+    if coat_weight == 0.0 and "coat_weight" not in textures:
+        textures.pop("coat_roughness", None)  # no coat: its roughness image would draw nothing
+    elif note := coat_note(node):
+        warnings.append(note)
+    sheen_weight = scalar_input(node, "Sheen Weight", 0.0, warnings, "no sheen")
+    sheen_tint = colour_input(node, "Sheen Tint", (1.0, 1.0, 1.0), sink("sheen_tint"), "white")
+    sheen_roughness = scalar_input(node, "Sheen Roughness", 0.5, sink("sheen_roughness"), "roughness 0.5", 1.0)
+    if sheen_weight == 0.0:
+        textures.pop("sheen_tint", None)  # no sheen: its images would draw nothing
+        textures.pop("sheen_roughness", None)
+    elif "sheen_tint" in textures:
+        # The weight goes into the tint image's sampler, as Emission Strength does.
+        textures["sheen_tint"] = scaled(textures["sheen_tint"], sheen_weight)
+        sheen_weight = 1.0
     # "" is the mesh's active render UV map, unknown here: only two named maps surely differ. A glTF
     # import names its one map on the Normal Map node and leaves the image nodes on the default.
     uv_maps = {texture.uv_map for texture in textures.values()} - {""}
@@ -200,6 +244,8 @@ def material_description(material):
         base_color, opacity, metallic, roughness, emission_color, emission_strength,
         is_principled=True, warnings=tuple(warnings), viewport_color=viewport[:3],
         textures=tuple(textures.items()), ior=ior, specular_level=specular_level, specular_tint=tint,
+        coat_weight=coat_weight, coat_roughness=coat_roughness, sheen_weight=sheen_weight,
+        sheen_tint=sheen_tint, sheen_roughness=sheen_roughness,
     )
 
 
@@ -270,8 +316,8 @@ def material_export(description, preferred):
         texture = sampled("normal", "normal")
         if texture is not None:
             parameters.append(("normal", anari.SAMPLER, texture))
-        # Non-metals reflect by IOR and Specular IOR Level. VisRTX's specular defaults to 0 (no
-        # reflection at all); VisGL ignores specular and specularColor, so Specular Tint is VisRTX's.
+        # Non-metals reflect by IOR and Specular IOR Level. ANARI's specular defaults to 0 (no
+        # dielectric reflection at all), so it goes as 1 and Specular Tint as specularColor.
         for name, data_type, value in (
             ("ior", anari.FLOAT32, reflection_ior(description.ior, description.specular_level)),
             ("specular", anari.FLOAT32, 1.0),
@@ -279,12 +325,32 @@ def material_export(description, preferred):
         ):
             if support.supports(name, data_type):
                 parameters.append((name, data_type, value))
+        # Coat and sheen, always sent so that turning one off reaches the backend too.
+        coated = description.coat_weight > 0.0 or description.texture("coat_weight") is not None
+        sheened = any(description.sheen_color)
+        reason = getattr(support, "pbr_lobes_reason", None)
+        lobes = [lobe for lobe, used in (("Coat", coated), ("Sheen", sheened)) if used]
+        if reason and lobes:
+            warnings.append(f"{reason}; {' and '.join(lobes)} {'is' if len(lobes) == 1 else 'are'} not drawn.")
+        for key, name, data_type, value in (
+            ("coat_weight", "clearcoat", anari.FLOAT32, description.coat_weight),
+            ("coat_roughness", "clearcoatRoughness", anari.FLOAT32, description.coat_roughness),
+            ("sheen_tint", "sheenColor", anari.FLOAT32_VEC3, description.sheen_color),
+            ("sheen_roughness", "sheenRoughness", anari.FLOAT32, description.sheen_roughness),
+        ):
+            texture = None if reason else sampled(key, name)
+            if texture is not None:
+                parameters.append((name, anari.SAMPLER, texture))
+            elif support.supports(name, data_type):
+                parameters.append((name, data_type, value))
     elif description.is_principled:
         for requested, name in (
             (description.metallic != 0.0 or description.texture("metallic"), "metallic"),
             (description.roughness != 0.5 or description.texture("roughness"), "roughness"),
             (any(description.emissive) or description.texture("emission"), "emission"),
             (description.texture("normal"), "the normal map"),
+            (description.coat_weight > 0.0 or description.texture("coat_weight"), "the coat"),
+            (any(description.sheen_color), "the sheen"),
         ):
             if requested:
                 warnings.append(f"Backend uses matte materials; {name} is approximated by diffuse colour.")

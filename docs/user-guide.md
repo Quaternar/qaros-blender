@@ -230,6 +230,8 @@ The add-on streams each material's **Principled BSDF** that feeds **Surface** on
 | **IOR**, **Specular IOR Level** | how strongly a non-metal reflects (highlights) | IOR 1.5, level 0.5 |
 | **Specular Tint** | colour of a non-metal's reflection | white |
 | **Normal** | a normal map ([Image textures](#image-textures)) | the mesh's normals |
+| **Coat Weight**, **Coat Roughness** | a clear glossy layer over the surface | no coat, roughness 0.03 |
+| **Sheen Weight** × **Sheen Tint**, **Sheen Roughness** | a soft sheen at grazing angles (velvet, cloth) | no sheen (Weight), white, 0.5 |
 
 What each backend shows:
 
@@ -239,12 +241,15 @@ What each backend shows:
 | Metallic, Roughness, Emission | yes | no (matte) | yes | yes, or no with **VisRTX materials** Matte |
 | Alpha | yes | yes | no (opaque) | yes |
 | IOR, Specular IOR Level | yes | no (matte) | no | yes, or no with **VisRTX materials** Matte |
-| Specular Tint | no | no | no | yes, or no with **VisRTX materials** Matte |
+| Specular Tint, Coat, Sheen | yes¹ | no | no | yes, or no with **VisRTX materials** Matte |
+
+¹ Needs QAROS 0.10.0 or newer; with an older QAROS **Diagnostics** says coat and sheen are not drawn.
 
 - **Material with nodes off,** or a shader other than a Principled BSDF (mix shaders, groups): the viewport display colour and alpha, with a note in **Diagnostics**.
 - **Lights:** a sun stays a sun; point, spot and area lamps become point lights. A scene without lamps gets one sun. **Ambient light** lights the faces lamps miss.
 - **World:** an **Environment Texture** (equirectangular image, for example an HDRI) on the World's **Background**, with its **Strength** and the rotation of a **Mapping** node, or the Background's plain colour, becomes an environment light that lights and reflects in the scene without being drawn behind it: metal reflects it as in EEVEE. In **Material Preview** (and **Rendered** with the viewport's **World** option off) Blender lights the viewport with its studio HDRI instead, and so does the stream, with the HDRI's intensity and rotation. Only **VisGL** of a QAROS that has its environment light gets it; on VisRTX, OSPRay and an older QAROS the World is left out without a message (the console says `world: not streamed`), and metal reflects only the lamps and the ambient light.
-- **Not streamed:** procedural textures, vertex colours, bump and displacement, transmission and glass, coat, sheen, subsurface and the other advanced Principled inputs, and images on any of them or on IOR and Specular. VisGL draws none of these; VisRTX only some, so they stay out until both do.
+- **Coat** is drawn clear at IOR 1.5: **Coat Tint**, **Coat IOR** and **Coat Normal** are not streamed (**Diagnostics** says so for Tint and IOR).
+- **Not streamed:** procedural textures, vertex colours, bump and displacement, transmission and glass, subsurface, anisotropy, thin film and the other advanced Principled inputs, and images on them or on IOR and Specular. VisGL cannot draw transmission, so it stays out on both backends.
 - Shading follows the backend, so the picture does not match Blender's viewport, EEVEE or Cycles exactly.
 
 ### Image textures
@@ -258,9 +263,11 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 | **Alpha** | image **Alpha** (cut-outs, leaves) | yes | yes | no | yes |
 | **Emission Color** | image **Color**; **Emission Strength** multiplies it | yes | yes | no | no |
 | **Normal** | image **Color** (Non-Color) → **Normal Map** (Tangent Space); its **Strength** (a value, not linked) carries over | yes¹ | yes | no | no |
+| **Coat Weight**, **Coat Roughness**, **Sheen Roughness** | image **Color** (Non-Color), or one channel through **Separate Color** | yes¹ | yes | no | no |
+| **Sheen Tint** | image **Color**; **Sheen Weight** multiplies it | yes¹ | yes | no | no |
 
-¹ Needs QAROS 0.10.0 or newer. With an older QAROS the surface shows without relief, and
-**Diagnostics** says so.
+¹ Needs QAROS 0.10.0 or newer. With an older QAROS the surface shows without relief, coat or
+sheen, and **Diagnostics** says so.
 
 - **Between the image and the input,** these carry over:
   - reroutes, **Separate Color** (RGB), and **Mapping** on the image's **Vector** (tiling, offset, rotation);
