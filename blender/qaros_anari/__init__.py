@@ -1798,18 +1798,9 @@ def register_properties():
         default=True,
         update=lambda obj, _context: obj.update_tag(),
     )
-    # Material > QAROS, saved with the .blend: inputs neither a sampler nor a per-texel program can
-    # follow are baked with Cycles (baking.py). Changing it updates the material, so the handler runs.
-    bpy.types.Material.qaros_bake_inputs = bpy.props.BoolProperty(
-        name="Bake Unsupported Inputs",
-        description=(
-            "Bake inputs the stream cannot follow (procedural textures, coordinates other than UV maps, "
-            "geometry and attributes) into images with Cycles. Blender waits for each bake, which runs "
-            "again after the material's nodes change. Needs a UV map; a material on several objects is "
-            "baked only when its nodes do not depend on the object"
-        ),
-        default=False,
-    )
+    # Material > QAROS, saved with the .blend (baking.py). Changing it tags the material, so the
+    # handler runs and the evaluated material carries it.
+    bpy.types.Material.qaros_bake_inputs = baking.bake_inputs_property()
     # The stream's shading, for this Blender session (shading.py).
     bpy.types.WindowManager.qaros_shading = bpy.props.EnumProperty(
         name="Stream Shading",

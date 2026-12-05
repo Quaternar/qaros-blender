@@ -8,6 +8,12 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Fixed
+
+- Ticking **Bake Unsupported Inputs** now takes effect at once. Before, Blender did not report the
+  change, so the stream baked nothing until the material was edited again, and a stream started or
+  resynced after the tick still treated it as off.
+
 ## [0.14.0] - 2026-12-05
 
 ### Changed

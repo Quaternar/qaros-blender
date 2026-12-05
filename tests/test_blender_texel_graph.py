@@ -17,7 +17,7 @@ from qaros_anari.texture_graph import SOCKETS  # noqa: E402
 
 SIZE = 32
 # The add-on registers this on Material; these tests import its modules without registering it.
-bpy.types.Material.qaros_bake_inputs = bpy.props.BoolProperty()
+bpy.types.Material.qaros_bake_inputs = baking.bake_inputs_property()
 
 
 def gradient_image(name, size=SIZE, srgb_bytes=False):
@@ -383,6 +383,15 @@ class Capture(unittest.TestCase):
         bpy.context.view_layer.update()
         return self.capture.capture(bpy.context.evaluated_depsgraph_get(), (), False,
                                     materials.material_descriptions(bpy.data.materials))
+
+    def test_ticking_bake_inputs_reaches_the_evaluated_material(self):
+        """A full capture (start, resync) describes the evaluated material: ticking the option after
+        the scene was evaluated must reach it, so the property tags the material."""
+        bpy.context.view_layer.update()
+        self.material.qaros_bake_inputs = True
+        bpy.context.view_layer.update()
+        evaluated = self.obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        self.assertTrue(evaluated.material_slots[0].material.qaros_bake_inputs)
 
     def test_a_derived_texture_is_sent_and_an_edit_replaces_it(self):
         gamma = self.material.node_tree.nodes.new("ShaderNodeGamma")

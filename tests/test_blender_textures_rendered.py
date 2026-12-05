@@ -16,7 +16,10 @@ import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
-from qaros_anari import anari, block_compression, sync  # noqa: E402
+from qaros_anari import anari, baking, block_compression, sync  # noqa: E402
+
+# Registered by the add-on's register(), which these tests do not run.
+bpy.types.Material.qaros_bake_inputs = baking.bake_inputs_property()
 
 FOLDER = os.getcwd()
 SIZE = 64
@@ -30,11 +33,11 @@ def uniform(name, rgba):
     return img
 
 
-def halves(name, left, right):
-    img = bpy.data.images.new(name, 8, 8, alpha=True)
-    pixels = np.empty((8, 8, 4), dtype=np.float32)
-    pixels[:, :4] = left
-    pixels[:, 4:] = right
+def halves(name, left, right, size=8):
+    img = bpy.data.images.new(name, size, size, alpha=True)
+    pixels = np.empty((size, size, 4), dtype=np.float32)
+    pixels[:, :size // 2] = left
+    pixels[:, size // 2:] = right
     img.pixels.foreach_set(pixels.ravel())
     return img
 
@@ -79,15 +82,20 @@ class RenderedTextureTests(unittest.TestCase):
         bpy.context.scene.collection.objects.link(sun)
         bpy.context.view_layer.update()
 
-    def render(self, inspect=None, compress=False):
+    def render(self, inspect=None, compress=False, bake=False):
         """The frame as (SIZE, SIZE, RGBA) ints; `inspect(mirror)` runs once the scene is applied.
-        `compress`: the Compress textures preference."""
+        `compress`: the Compress textures preference. `bake`: runs the one bake the capture asks
+        for, as the add-on's bake timer does, and renders the capture that follows it."""
         device = self.device
         # The backend qaros chose, as the add-on passes it: an older VisGL leaves normal maps out.
         mirror = sync.SceneMirror(device, device.property_string("qar.backend"), compress_textures=compress)
         mirror.configure_renderer(0.05, (0.0, 0.0, 0.0, 0.0))
         capture = sync.SceneCapture(material_support=mirror.material_support)
-        mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        snapshot = capture.capture(bpy.context.evaluated_depsgraph_get(), (), True)
+        if bake:
+            self.run_bake(capture)
+            snapshot = capture.capture(bpy.context.evaluated_depsgraph_get(), (), True)
+        mirror.apply(snapshot)
         if inspect is not None:
             inspect(mirror)
         camera = device.new("Camera", "perspective")
@@ -155,6 +163,64 @@ class RenderedTextureTests(unittest.TestCase):
             np.testing.assert_allclose(half(chain)[:, :, :3].mean(axis=(0, 1)), half(image)[:, :, :3].mean(axis=(0, 1)),
                                        atol=3)
         self.assertGreater(self.left(chain)[:, :, 1].mean(), self.left(chain)[:, :, 0].mean() + 20)  # cyan
+
+    def run_bake(self, capture):
+        self.assertEqual(len(capture.bakes.pending), 1, "the material asks for one bake")
+        identity, source = capture.bakes.take()
+        pixels, obj, reason = baking.bake_input(bpy.context.scene, bpy.context.evaluated_depsgraph_get(), source, 64)
+        self.assertIsNone(reason)
+        self.assertTrue(capture.store_bake(identity, pixels, obj, reason))
+
+    def assert_renders_as_red_and_blue_halves(self, setup, bake=False):
+        """`setup`'s Base Color renders as an image red on the left and blue on the right, of the
+        size the derived (8) or baked (64) image has (repeat wraps the edge texels over the plane's
+        border); the input's constant (grey) would not."""
+        def plain(tree, shader):
+            node = image_node(tree, halves("Plain", (1, 0, 0, 1), (0, 0, 1, 1), 64 if bake else 8))
+            tree.links.new(node.outputs["Color"], shader.inputs["Base Color"])
+        self.scene(setup)
+        if bake:
+            bpy.data.materials["Textured"].qaros_bake_inputs = True  # tags the material, as a click does
+            bpy.context.view_layer.update()
+        worked_out = self.render(bake=bake)
+        self.scene(plain)
+        image = self.render()
+        for half in (self.left, self.right):
+            np.testing.assert_allclose(half(worked_out)[:, :, :3].mean(axis=(0, 1)),
+                                       half(image)[:, :, :3].mean(axis=(0, 1)), atol=4)
+        self.assertGreater(self.left(worked_out)[:, :, 0].mean(), self.left(worked_out)[:, :, 2].mean() + 20)
+        self.assertGreater(self.right(worked_out)[:, :, 2].mean(), self.right(worked_out)[:, :, 0].mean() + 20)
+
+    @staticmethod
+    def red_to_blue(tree, constant):
+        ramp = tree.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.interpolation = "CONSTANT" if constant else "LINEAR"
+        low, high = ramp.color_ramp.elements
+        low.position, low.color = 0.0, (1.0, 0.0, 0.0, 1.0)
+        high.position, high.color = (0.5 if constant else 1.0), (0.0, 0.0, 1.0, 1.0)
+        return ramp
+
+    def test_a_color_ramp_on_an_image_renders_as_the_image_it_works_out(self):
+        """Black and white halves through a red-to-blue Color Ramp: a derived image, worked out
+        per texel, renders as an image holding red and blue."""
+        def ramped(tree, shader):
+            node = image_node(tree, halves("Halves", (0, 0, 0, 1), (1, 1, 1, 1)))
+            ramp = self.red_to_blue(tree, constant=False)
+            tree.links.new(node.outputs["Color"], ramp.inputs["Fac"])
+            tree.links.new(ramp.outputs["Color"], shader.inputs["Base Color"])
+        self.assert_renders_as_red_and_blue_halves(ramped)
+
+    def test_a_baked_procedural_texture_renders_as_its_bake(self):
+        """A Gradient texture over the UV map through a Constant ramp (red below 0.5, blue above),
+        with Bake Unsupported Inputs: baked with Cycles, rendered as an image holding the halves."""
+        def gradient(tree, shader):
+            coordinates = tree.nodes.new("ShaderNodeTexCoord")
+            texture = tree.nodes.new("ShaderNodeTexGradient")
+            ramp = self.red_to_blue(tree, constant=True)
+            tree.links.new(coordinates.outputs["UV"], texture.inputs["Vector"])
+            tree.links.new(texture.outputs["Fac"], ramp.inputs["Fac"])
+            tree.links.new(ramp.outputs["Color"], shader.inputs["Base Color"])
+        self.assert_renders_as_red_and_blue_halves(gradient, bake=True)
 
     def test_clip_draws_black_outside_the_image(self):
         """U scaled by 2: the plane's right half reads outside the image. Clip draws it black, as

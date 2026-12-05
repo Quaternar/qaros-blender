@@ -50,6 +50,31 @@ VARYING_NODES = OBJECT_NODES | {"TEX_COORD", "UVMAP"}
 ACTIVE = False  # a bake is running: depsgraph updates it causes are not the user's
 
 
+def bake_inputs_changed(material, _context):
+    """Tags the material: a property the add-on registers is no node input, so setting it tags
+    nothing. Untagged, the depsgraph handler never hears of the change, and the evaluated material
+    that a full capture reads keeps the old value."""
+    material.update_tag()
+
+
+def bake_inputs_property():
+    """Material.qaros_bake_inputs, Material > QAROS > Bake Unsupported Inputs, saved with the .blend:
+    inputs neither a sampler nor a per-texel program can follow are baked with Cycles."""
+    import bpy
+
+    return bpy.props.BoolProperty(
+        name="Bake Unsupported Inputs",
+        description=(
+            "Bake inputs the stream cannot follow (procedural textures, coordinates other than UV maps, "
+            "geometry and attributes) into images with Cycles. Blender waits for each bake, which runs "
+            "again after the material's nodes change. Needs a UV map; a material on several objects is "
+            "baked only when its nodes do not depend on the object"
+        ),
+        default=False,
+        update=bake_inputs_changed,
+    )
+
+
 def is_bake_datablock(name):
     return name.startswith(PREFIX)
 
