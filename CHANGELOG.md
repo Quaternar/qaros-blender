@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-05
+
 ### Changed
 
 - **Nodes on images** stream about four times sooner after an edit: a Color Ramp and Hue/Saturation
