@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-05
+
 ### Added
 
 - **Bump** and the material's **Displacement** now show relief in QAROS on VisGL and VisRTX: the
