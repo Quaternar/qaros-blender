@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-05
+
 ### Added
 
 - **Color Ramp, Hue/Saturation, Gamma, Curves, Map Range, every Math, two images mixed** and node
