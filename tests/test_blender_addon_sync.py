@@ -1529,6 +1529,7 @@ class SceneSyncTests(unittest.TestCase):
             viewport_color=tuple(material.diffuse_color)[:3],
             # Blender's default 0.03, as the float32 the socket holds.
             coat_roughness=node.inputs["Coat Roughness"].default_value,
+            thin_film_ior=node.inputs["Thin Film IOR"].default_value,
         )
         description = self.mirror.material_descriptions[material.name]
         self.assertEqual(description, expected)

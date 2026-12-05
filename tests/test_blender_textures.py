@@ -1308,6 +1308,89 @@ class CoatSheenTests(unittest.TestCase):
         self.assertIsNotNone(sync.pbr_lobes_reason("visgl", ()))
 
 
+GLASS = (("transmission", anari.FLOAT32), ("transmission", anari.SAMPLER), ("iridescence", anari.FLOAT32),
+         ("iridescenceThickness", anari.FLOAT32), ("iridescenceIor", anari.FLOAT32))
+GLASS_EXTENSIONS = ("ANARI_KHR_GEOMETRY_TRIANGLE", sync.VISGL_PBR_TRANSMISSION, sync.VISGL_PBR_IRIDESCENCE)
+
+
+def glass_device(extensions=()):
+    """A TextureDevice that also advertises transmission and iridescence, as VisGL and VisRTX do."""
+    device = TextureDevice(extensions=extensions)
+    device.support = anari.MaterialSupport(
+        "physicallyBased", tuple(device.support.parameters) + GLASS, ("opaque", "blend"), image_samplers=True,
+    )
+    return device
+
+
+class TransmissionThinFilmTests(unittest.TestCase):
+    """Principled Transmission Weight goes as transmission (an image as a sampler), Thin Film
+    Thickness and IOR as iridescence 1, iridescenceThickness and iridescenceIor. A VisGL before the
+    QAROS build that lists VISGL_PBR_TRANSMISSION / VISGL_PBR_IRIDESCENCE draws neither."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.material = bpy.data.materials.new("Glass")
+        blender_support.enable_nodes(self.material)
+        self.shader = shader(self.material)
+
+    def apply(self, device, backend="visgl"):
+        plane("P", self.material)
+        bpy.context.view_layer.update()
+        mirror = sync.SceneMirror(device, backend)
+        mirror.apply(sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        (material,) = device.of_kind("Material")
+        return mirror, device.objects[material]
+
+    def test_the_description_reads_transmission_and_thin_film(self):
+        self.shader.inputs["Transmission Weight"].default_value = 0.9
+        self.shader.inputs["Thin Film Thickness"].default_value = 320.0
+        self.shader.inputs["Thin Film IOR"].default_value = 1.45
+        description = materials.material_description(self.material)
+        self.assertAlmostEqual(description.transmission_weight, 0.9, places=5)
+        self.assertAlmostEqual(description.thin_film_thickness, 320.0, places=3)
+        self.assertAlmostEqual(description.thin_film_ior, 1.45, places=5)
+        self.assertFalse(description.warnings)
+
+    def test_visgl_with_the_extensions_draws_glass_with_a_film(self):
+        self.shader.inputs["Transmission Weight"].default_value = 1.0
+        self.shader.inputs["Thin Film Thickness"].default_value = 250.0
+        _mirror, material = self.apply(glass_device(GLASS_EXTENSIONS))
+        parameters = material["parameters"]
+        self.assertAlmostEqual(parameters["transmission"], 1.0, places=5)
+        self.assertEqual(parameters["iridescence"], 1.0)
+        self.assertAlmostEqual(parameters["iridescenceThickness"], 250.0, places=3)
+        self.assertAlmostEqual(parameters["iridescenceIor"], 1.33, places=5)
+
+    def test_no_film_sends_iridescence_zero(self):
+        _mirror, material = self.apply(glass_device(GLASS_EXTENSIONS))
+        self.assertEqual(material["parameters"]["iridescence"], 0.0)
+        self.assertEqual(material["parameters"]["transmission"], 0.0)
+
+    def test_a_transmission_image_goes_as_a_sampler(self):
+        texture = node(self.material, "ShaderNodeTexImage")
+        texture.image = image("Glass")
+        link(self.material, texture.outputs["Color"], self.shader.inputs["Transmission Weight"])
+        _mirror, material = self.apply(glass_device(GLASS_EXTENSIONS), backend="visrtx")
+        self.assertEqual(material["types"]["transmission"], anari.SAMPLER)
+
+    def test_an_older_visgl_gets_a_note(self):
+        self.shader.inputs["Transmission Weight"].default_value = 1.0
+        self.shader.inputs["Thin Film Thickness"].default_value = 250.0
+        mirror, _material = self.apply(glass_device(("ANARI_KHR_GEOMETRY_TRIANGLE",)))
+        _support, _parameters, warnings = materials.material_export(
+            materials.material_description(self.material), mirror.material_support
+        )
+        self.assertTrue(any("update QAROS" in w and "Transmission is not drawn" in w for w in warnings), warnings)
+        self.assertTrue(any("update QAROS" in w and "Thin Film is not drawn" in w for w in warnings), warnings)
+
+    def test_the_extensions_matter_only_on_visgl(self):
+        for reason, extension in ((sync.pbr_transmission_reason, sync.VISGL_PBR_TRANSMISSION),
+                                  (sync.pbr_iridescence_reason, sync.VISGL_PBR_IRIDESCENCE)):
+            self.assertIsNone(reason("visrtx", ()))
+            self.assertIsNone(reason("visgl", (extension,)))
+            self.assertIsNotNone(reason("visgl", ()))
+
+
 if __name__ == "__main__":
     result = unittest.main(argv=[sys.argv[0]], exit=False).result
     sys.exit(0 if result.wasSuccessful() else 1)

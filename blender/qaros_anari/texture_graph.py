@@ -43,6 +43,7 @@ INPUTS = (
     ("coat_roughness", "Coat Roughness", "linear", "value"),
     ("sheen_tint", "Sheen Tint", "srgb", "colour"),
     ("sheen_roughness", "Sheen Roughness", "linear", "value"),
+    ("transmission_weight", "Transmission Weight", "linear", "value"),
 )
 SOCKETS = {key: socket for key, socket, _encoding, _kind in INPUTS}
 

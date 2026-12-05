@@ -244,6 +244,38 @@ class RenderedTextureTests(unittest.TestCase):
         red, _green, blue = self.render()[24:40, 24:40, :3].mean(axis=(0, 1))
         self.assertGreater(red, blue + 15, (red, blue))
 
+    def draws_glass(self):
+        """Whether the backend draws Transmission and Thin Film: VisRTX, and VisGL from the QAROS
+        build that lists VISGL_PBR_TRANSMISSION and VISGL_PBR_IRIDESCENCE."""
+        backend = self.device.property_string("qar.backend")
+        extensions = self.device.extensions()
+        return backend == "visrtx" or (backend == "visgl" and sync.VISGL_PBR_TRANSMISSION in extensions
+                                       and sync.VISGL_PBR_IRIDESCENCE in extensions)
+
+    def test_thin_film_colours_the_highlight(self):
+        """A 250 nm film of IOR 1.3 on a black, fairly smooth base turns the head-on highlight red
+        (thin-film Fresnel 0.048, 0.027, 0.005); without the film it is grey."""
+        if self.support.subtype != "physicallyBased" or not self.draws_glass():
+            self.skipTest(f"{BACKEND} draws no thin film")
+
+        def base(thickness):
+            def setup(tree, shader):
+                shader.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+                shader.inputs["Roughness"].default_value = 0.4
+                shader.inputs["Thin Film Thickness"].default_value = thickness
+                shader.inputs["Thin Film IOR"].default_value = 1.3
+            return setup
+
+        head_on = (math.radians(90), 0.0, 0.0)
+        colour = {}
+        for label, thickness in (("plain", 0.0), ("film", 250.0)):
+            self.scene(base(thickness), head_on)
+            colour[label] = self.render()[24:40, 24:40, :3].mean(axis=(0, 1))
+        red, _green, blue = colour["film"]
+        self.assertGreater(red, blue + 15, colour)
+        plain_red, _green, plain_blue = colour["plain"]
+        self.assertLess(abs(plain_red - plain_blue), 10, colour)
+
     def value_pair(self, socket, value, metallic):
         """(rendered with the value as an image, rendered with it as a constant)."""
         def textured(tree, shader):

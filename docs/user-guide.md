@@ -232,6 +232,8 @@ The add-on streams each material's **Principled BSDF** that feeds **Surface** on
 | **Normal** | a normal map ([Image textures](#image-textures)) | the mesh's normals |
 | **Coat Weight**, **Coat Roughness** | a clear glossy layer over the surface | no coat, roughness 0.03 |
 | **Sheen Weight** × **Sheen Tint**, **Sheen Roughness** | a soft sheen at grazing angles (velvet, cloth) | no sheen (Weight), white, 0.5 |
+| **Transmission Weight** | glass: what is behind shows through, tinted by Base Color and bent by **IOR** | no transmission |
+| **Thin Film Thickness**, **Thin Film IOR** | soap-bubble and oil-film colours in the reflection | no film, 1.33 |
 
 What each backend shows:
 
@@ -242,14 +244,19 @@ What each backend shows:
 | Alpha | yes | yes | no (opaque) | yes |
 | IOR, Specular IOR Level | yes | no (matte) | no | yes, or no with **VisRTX materials** Matte |
 | Specular Tint, Coat, Sheen | yes¹ | no | no | yes, or no with **VisRTX materials** Matte |
+| Transmission, Thin Film | yes¹ ² | no | no | yes, or no with **VisRTX materials** Matte |
 
-¹ Needs QAROS 0.10.0 or newer; with an older QAROS **Diagnostics** says coat and sheen are not drawn.
+¹ Needs QAROS 0.10.0 or newer; with an older QAROS **Diagnostics** says coat, sheen, transmission or thin film is not drawn.
+
+² VisGL draws glass as a thin wall over what is opaque behind it: glass behind glass shows only the
+opaque scene, a solid glass object bends the view once, and glass still casts a full shadow. Glass in
+front of nothing stays see-through in the headset.
 
 - **Material with nodes off,** or a shader other than a Principled BSDF (mix shaders, groups): the viewport display colour and alpha, with a note in **Diagnostics**.
 - **Lights:** a sun stays a sun; point, spot and area lamps become point lights. A scene without lamps gets one sun. **Ambient light** lights the faces lamps miss.
 - **World:** an **Environment Texture** (equirectangular image, for example an HDRI) on the World's **Background**, with its **Strength** and the rotation of a **Mapping** node, or the Background's plain colour, becomes an environment light that lights and reflects in the scene without being drawn behind it: metal reflects it as in EEVEE. In **Material Preview** (and **Rendered** with the viewport's **World** option off) Blender lights the viewport with its studio HDRI instead, and so does the stream, with the HDRI's intensity and rotation. Only **VisGL** of a QAROS that has its environment light gets it; on VisRTX, OSPRay and an older QAROS the World is left out without a message (the console says `world: not streamed`), and metal reflects only the lamps and the ambient light.
 - **Coat** is drawn clear at IOR 1.5: **Coat Tint**, **Coat IOR** and **Coat Normal** are not streamed (**Diagnostics** says so for Tint and IOR).
-- **Not streamed:** procedural textures, vertex colours, bump and displacement, transmission and glass, subsurface, anisotropy, thin film and the other advanced Principled inputs, and images on them or on IOR and Specular. VisGL cannot draw transmission, so it stays out on both backends.
+- **Not streamed:** procedural textures, vertex colours, bump and displacement, subsurface, anisotropy and the other advanced Principled inputs, and images on them or on IOR, Specular and Thin Film.
 - Shading follows the backend, so the picture does not match Blender's viewport, EEVEE or Cycles exactly.
 
 ### Image textures
@@ -265,9 +272,10 @@ An **Image Texture** node shows its image in QAROS on these inputs:
 | **Normal** | image **Color** (Non-Color) → **Normal Map** (Tangent Space); its **Strength** (a value, not linked) carries over | yes¹ | yes | no | no |
 | **Coat Weight**, **Coat Roughness**, **Sheen Roughness** | image **Color** (Non-Color), or one channel through **Separate Color** | yes¹ | yes | no | no |
 | **Sheen Tint** | image **Color**; **Sheen Weight** multiplies it | yes¹ | yes | no | no |
+| **Transmission Weight** | image **Color** (Non-Color), or one channel through **Separate Color** | yes¹ | yes | no | no |
 
-¹ Needs QAROS 0.10.0 or newer. With an older QAROS the surface shows without relief, coat or
-sheen, and **Diagnostics** says so.
+¹ Needs QAROS 0.10.0 or newer. With an older QAROS the surface shows without relief, coat, sheen
+or transmission, and **Diagnostics** says so.
 
 - **Between the image and the input,** these carry over:
   - reroutes, **Separate Color** (RGB), and **Mapping** on the image's **Vector** (tiling, offset, rotation);

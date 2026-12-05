@@ -661,7 +661,8 @@ class SceneCapture:
                     changes["emission_color"] = tuple(max(0.0, v) for v in average[:3])
                 elif name == "sheen_tint":
                     changes["sheen_tint"] = tuple(max(0.0, v) for v in average[:3])
-                elif name in ("metallic", "roughness", "opacity", "coat_weight", "coat_roughness", "sheen_roughness"):
+                elif name in ("metallic", "roughness", "opacity", "coat_weight", "coat_roughness", "sheen_roughness",
+                              "transmission_weight"):
                     changes[name] = min(1.0, max(0.0, average[0]))
                 if identity not in self.sent_textures:
                     snapshot.textures[identity] = pixels
@@ -791,6 +792,27 @@ def pbr_lobes_reason(backend, extensions):
     return None
 
 
+VISGL_PBR_TRANSMISSION = "ANARI_VISGL_PBR_TRANSMISSION"
+VISGL_PBR_IRIDESCENCE = "ANARI_VISGL_PBR_IRIDESCENCE"
+
+
+def pbr_transmission_reason(backend, extensions):
+    """Why `backend` draws no transmission although it advertises `transmission`, or None. VisGL
+    took the parameter and drew the surface opaque until the QAROS build that lists
+    VISGL_PBR_TRANSMISSION."""
+    if backend == "visgl" and VISGL_PBR_TRANSMISSION not in extensions:
+        return "This QAROS draws no transmission on VisGL; update QAROS or use VisRTX"
+    return None
+
+
+def pbr_iridescence_reason(backend, extensions):
+    """Why `backend` draws no thin film although it advertises `iridescence`, or None. VisGL took
+    the parameter and ignored it until the QAROS build that lists VISGL_PBR_IRIDESCENCE."""
+    if backend == "visgl" and VISGL_PBR_IRIDESCENCE not in extensions:
+        return "This QAROS draws no thin film on VisGL; update QAROS or use VisRTX"
+    return None
+
+
 def renderer_material_support(matte_only, support):
     """`support` narrowed to the matte model when `matte_only` gives a reason and the backend has
     one; otherwise unchanged."""
@@ -819,6 +841,8 @@ class SceneMirror:
         extensions = device.extensions()
         self.material_support.normal_map_reason = normal_map_reason(backend, extensions)
         self.material_support.pbr_lobes_reason = pbr_lobes_reason(backend, extensions)
+        self.material_support.pbr_transmission_reason = pbr_transmission_reason(backend, extensions)
+        self.material_support.pbr_iridescence_reason = pbr_iridescence_reason(backend, extensions)
         # Compress textures preference, where the device takes BC7 and BC6H blocks: images go as
         # compressedImage2D samplers, a quarter (BC7) or a sixteenth (BC6H) of the memory.
         self.compress_textures = compress_textures and block_compression.supported(extensions, backend)
@@ -1019,6 +1043,7 @@ class SceneMirror:
             "clearcoatRoughness": (anari.FLOAT32, description.coat_roughness),
             "sheenColor": (anari.FLOAT32_VEC3, description.sheen_color),
             "sheenRoughness": (anari.FLOAT32, description.sheen_roughness),
+            "transmission": (anari.FLOAT32, description.transmission_weight),
         }
         resolved = []
         for name, data_type, value in parameters:

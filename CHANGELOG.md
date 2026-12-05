@@ -8,6 +8,14 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Added
+
+- **Transmission** and **Thin Film** stream: Transmission Weight (a constant or an image) shows glass
+  that refracts what is behind it, tinted by Base Color; Thin Film Thickness and Thin Film IOR give
+  soap-bubble colours. On VisRTX, and on VisGL from QAROS 0.10.0 (with an older QAROS
+  **Diagnostics** says they are not drawn). On VisGL glass is a thin wall and does not show other
+  glass behind it.
+
 ## [0.11.0] - 2026-12-05
 
 ### Added

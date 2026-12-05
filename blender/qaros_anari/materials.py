@@ -35,6 +35,12 @@ class MaterialDescription:
     sheen_weight: float = 0.0
     sheen_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
     sheen_roughness: float = 0.5
+    # Principled Transmission Weight (ANARI transmission, tinted by the base colour), Thin Film
+    # Thickness in nanometres and Thin Film IOR (ANARI iridescence 1, iridescenceThickness and
+    # iridescenceIor; thickness 0 is no film).
+    transmission_weight: float = 0.0
+    thin_film_thickness: float = 0.0
+    thin_film_ior: float = 1.33
 
     @property
     def sheen_color(self):
@@ -234,6 +240,11 @@ def material_description(material):
         # The weight goes into the tint image's sampler, as Emission Strength does.
         textures["sheen_tint"] = scaled(textures["sheen_tint"], sheen_weight)
         sheen_weight = 1.0
+    transmission_weight = scalar_input(
+        node, "Transmission Weight", 0.0, sink("transmission_weight"), "no transmission", 1.0
+    )
+    thin_film_thickness = scalar_input(node, "Thin Film Thickness", 0.0, warnings, "no thin film")
+    thin_film_ior = max(1.0, scalar_input(node, "Thin Film IOR", 1.33, warnings, "IOR 1.33"))
     # "" is the mesh's active render UV map, unknown here: only two named maps surely differ. A glTF
     # import names its one map on the Normal Map node and leaves the image nodes on the default.
     uv_maps = {texture.uv_map for texture in textures.values()} - {""}
@@ -245,7 +256,8 @@ def material_description(material):
         is_principled=True, warnings=tuple(warnings), viewport_color=viewport[:3],
         textures=tuple(textures.items()), ior=ior, specular_level=specular_level, specular_tint=tint,
         coat_weight=coat_weight, coat_roughness=coat_roughness, sheen_weight=sheen_weight,
-        sheen_tint=sheen_tint, sheen_roughness=sheen_roughness,
+        sheen_tint=sheen_tint, sheen_roughness=sheen_roughness, transmission_weight=transmission_weight,
+        thin_film_thickness=thin_film_thickness, thin_film_ior=thin_film_ior,
     )
 
 
@@ -343,6 +355,28 @@ def material_export(description, preferred):
                 parameters.append((name, anari.SAMPLER, texture))
             elif support.supports(name, data_type):
                 parameters.append((name, data_type, value))
+        # Transmission and thin film, always sent so that turning one off reaches the backend too.
+        transmissive = description.transmission_weight > 0.0 or description.texture("transmission_weight") is not None
+        filmed = description.thin_film_thickness > 0.0
+        transmission_reason = getattr(support, "pbr_transmission_reason", None)
+        for used, what, why in (
+            (transmissive, "Transmission", transmission_reason),
+            (filmed, "Thin Film", getattr(support, "pbr_iridescence_reason", None)),
+        ):
+            if used and why:
+                warnings.append(f"{why}; {what} is not drawn.")
+        texture = None if transmission_reason else sampled("transmission_weight", "transmission")
+        if texture is not None:
+            parameters.append(("transmission", anari.SAMPLER, texture))
+        elif support.supports("transmission", anari.FLOAT32):
+            parameters.append(("transmission", anari.FLOAT32, description.transmission_weight))
+        for name, value in (
+            ("iridescence", 1.0 if filmed else 0.0),
+            ("iridescenceThickness", description.thin_film_thickness),
+            ("iridescenceIor", description.thin_film_ior),
+        ):
+            if support.supports(name, anari.FLOAT32):
+                parameters.append((name, anari.FLOAT32, value))
     elif description.is_principled:
         for requested, name in (
             (description.metallic != 0.0 or description.texture("metallic"), "metallic"),
@@ -351,6 +385,8 @@ def material_export(description, preferred):
             (description.texture("normal"), "the normal map"),
             (description.coat_weight > 0.0 or description.texture("coat_weight"), "the coat"),
             (any(description.sheen_color), "the sheen"),
+            (description.transmission_weight > 0.0 or description.texture("transmission_weight"), "transmission"),
+            (description.thin_film_thickness > 0.0, "the thin film"),
         ):
             if requested:
                 warnings.append(f"Backend uses matte materials; {name} is approximated by diffuse colour.")
