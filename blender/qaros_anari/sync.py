@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import anari, textures
+from . import anari, block_compression, textures
 from .materials import (
     COLOR_KEY_PREFIX,
     FALLBACK_MATERIAL,
@@ -791,7 +791,7 @@ class SceneMirror:
     """Owns every ANARI object it creates on `device` and the world the stream renders. Never
     touches bpy: it runs on the SyncWorker thread. `backend` is the one qaros forwards to."""
 
-    def __init__(self, device, backend=None, volume_cube=None, visrtx_matte=False):
+    def __init__(self, device, backend=None, volume_cube=None, visrtx_matte=False, compress_textures=False):
         self.device = device
         # Returns qar.volumeCube (16 floats, column-major) or None. None as the callable: no culling.
         self.volume_cube = volume_cube
@@ -802,7 +802,11 @@ class SceneMirror:
         # Before publishing the first frame: no target can hold the backend gate yet. Later
         # material updates and panel redraws use this copied metadata, never query the backend.
         self.material_support = renderer_material_support(matte_only, device.material_support())
-        self.material_support.normal_map_reason = normal_map_reason(backend, device.extensions())
+        extensions = device.extensions()
+        self.material_support.normal_map_reason = normal_map_reason(backend, extensions)
+        # Compress textures preference, where the device takes BC7 and BC6H blocks: images go as
+        # compressedImage2D samplers, a quarter (BC7) or a sixteenth (BC6H) of the memory.
+        self.compress_textures = compress_textures and block_compression.supported(extensions, backend)
         # The World becomes an hdri light only where one can light the scene: OSPRay's SciVis
         # renderer ignores one, and VisGL has one only from the QAROS build on (lighting only,
         # never drawn, so it advertises no `visible`).
@@ -814,7 +818,8 @@ class SceneMirror:
         self.renderer = device.new("Renderer", subtype)
         self.groups = {}  # object name -> (group, [surfaces, geometries], triangles), None: no faces
         self.materials = {}  # material key -> material
-        self.images = {}  # image source -> device-owned 2D array of its texels
+        self.images = {}  # image source -> device-owned array of its texels (2D) or blocks (1D)
+        self.image_formats = {}  # image key -> compressed format of its array, None: uncompressed
         self.image_sizes = {}  # image key -> (width, height) of its array, border included
         self.samplers = {}  # TextureReference -> image2D sampler, shared by every material using it
         self.material_parameters = {}  # material key -> names of the parameters last written
@@ -874,39 +879,93 @@ class SceneMirror:
             self.device.set(handle, name, data_type, value)
         self.device.commit(handle)
 
+    def compressed_format(self, pixels):
+        """The compressedImage2D format `pixels` are sent in, or None for an uncompressed image2D:
+        BC6H for HDR emission, BC7 (sRGB for colour) otherwise; only with Compress textures on a
+        device that takes them, and sides that are whole blocks (4 texels)."""
+        if not self.compress_textures or not block_compression.compressible(pixels.width, pixels.height):
+            return None
+        if pixels.float_texels:
+            return "BC6H_UFLOAT"
+        return "BC7_SRGB" if pixels.encoding == "srgb" else "BC7"
+
+    def image_array(self, pixels, image_format):
+        """A device array of `pixels`: their texels (2D), or their blocks in `image_format` (1D)."""
+        if image_format is None:
+            return self.device.array2d(pixels.anari_type, pixels.width, pixels.height, pixels.data, pixels.item_bytes)
+        texels = np.frombuffer(pixels.data, dtype=np.float32 if pixels.float_texels else np.uint8)
+        texels = texels.reshape(pixels.height, pixels.width, 4)
+        encode = block_compression.encode_bc6h if pixels.float_texels else block_compression.encode_bc7
+        blocks = encode(texels)
+        return self.device.array(anari.UINT8, len(blocks), blocks, 1)
+
+    def set_sampler_image(self, handle, identity):
+        """`handle`'s image parameters for the array of `identity` (and its format and size when
+        compressed)."""
+        image_format = self.image_formats[identity]
+        if image_format is None:
+            self.device.set(handle, "image", anari.ARRAY2D, self.images[identity])
+            return
+        self.device.set(handle, "image", anari.ARRAY1D, self.images[identity])
+        self.device.set(handle, "format", anari.STRING, image_format)
+        self.device.set(handle, "size", anari.UINT64_VEC2, self.image_sizes[identity])
+
     def add_images(self, pixels_by_identity):
         """A device array per image, encoding and Clip padding (TextureReference.pixels_key ->
         TexturePixels); the pixels are not kept. New pixels for an image the worker has (a repaint,
-        a new Texture size) replace its array in every sampler drawing it."""
+        a new Texture size) replace its array in every sampler drawing it; when they change between
+        compressed and uncompressed (a Texture size whose sides are no longer whole blocks), the
+        materials drawing it get new samplers of the other subtype."""
         for identity, pixels in pixels_by_identity.items():
             if pixels is None:
                 continue
-            array = self.device.array2d(pixels.anari_type, pixels.width, pixels.height, pixels.data, pixels.item_bytes)
+            image_format = self.compressed_format(pixels)
+            array = self.image_array(pixels, image_format)
             previous = self.images.get(identity)
+            previous_format = self.image_formats.get(identity)
             self.images[identity] = array
             self.image_sizes[identity] = (pixels.width, pixels.height)
+            self.image_formats[identity] = image_format
             if previous is None:
                 continue
-            for texture, handle in self.samplers.items():
-                if texture.pixels_key == identity:
-                    self.device.set(handle, "image", anari.ARRAY2D, array)
-                    if texture.clip:  # the border's share of the image changes with its size
-                        self.device.set(handle, "inTransform", anari.FLOAT32_MAT4, self.in_transform(texture))
-                    self.device.commit(handle)
+            if (previous_format is None) != (image_format is None):
+                self.replace_samplers(identity)
+            else:
+                for texture, handle in self.samplers.items():
+                    if texture.pixels_key == identity:
+                        self.set_sampler_image(handle, identity)
+                        if texture.clip:  # the border's share of the image changes with its size
+                            self.device.set(handle, "inTransform", anari.FLOAT32_MAT4, self.in_transform(texture))
+                        self.device.commit(handle)
             self.device.release(previous)
             self.repainted = True
 
+    def replace_samplers(self, identity):
+        """Drops the samplers drawing `identity` and writes the materials that used them again, which
+        makes new samplers of the image's current subtype."""
+        stale = {texture: handle for texture, handle in self.samplers.items() if texture.pixels_key == identity}
+        if not stale:
+            return
+        for texture in stale:
+            del self.samplers[texture]
+        for key, description in self.material_descriptions.items():
+            used = any(texture.pixels_key == identity for _name, texture in getattr(description, "textures", ()))
+            if used and key in self.materials:
+                self.update_material(key, description)
+        for handle in stale.values():
+            self.device.release(handle)
+
     def sampler(self, texture):
-        """The image2D sampler drawing `texture` through the mesh's UVs (vertex.attribute0), or
-        None while its image has no pixels here."""
+        """The sampler drawing `texture` through the mesh's UVs (vertex.attribute0): image2D, or
+        compressedImage2D for a compressed image; None while its image has no pixels here."""
         if texture in self.samplers:
             return self.samplers[texture]
-        image = self.images.get(texture.pixels_key)
-        if image is None:
+        if texture.pixels_key not in self.images:
             return None
         device = self.device
-        handle = device.new("Sampler", "image2D")
-        device.set(handle, "image", anari.ARRAY2D, image)
+        compressed = self.image_formats[texture.pixels_key] is not None
+        handle = device.new("Sampler", "compressedImage2D" if compressed else "image2D")
+        self.set_sampler_image(handle, texture.pixels_key)
         device.set(handle, "inAttribute", anari.STRING, "attribute0")
         device.set(handle, "filter", anari.STRING, texture.interpolation)
         wrap = "clampToEdge" if texture.clip else texture.extension
@@ -1429,7 +1488,7 @@ class SceneMirror:
             device.release(handle)
         for handle in list(self.samplers.values()) + list(self.images.values()):
             device.release(handle)
-        self.samplers, self.images, self.image_sizes = {}, {}, {}
+        self.samplers, self.images, self.image_sizes, self.image_formats = {}, {}, {}, {}
         self.instances, self.lights, self.materials = [], [], {}
         self.lamps, self.environment, self.environment_description = [], None, None
         self.instance_slots, self.light_parameters = {}, None

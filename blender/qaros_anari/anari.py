@@ -26,10 +26,12 @@ SURFACE = 515
 SAMPLER = 516
 WORLD = 519
 INT32 = 1016
+UINT8 = 1004
 UFIXED8_VEC4 = 1039
 UINT32 = 1020
 UINT32_VEC2 = 1021
 UINT32_VEC3 = 1022
+UINT64_VEC2 = 1029
 FLOAT32 = 1068
 FLOAT32_VEC2 = 1069
 FLOAT32_VEC3 = 1070
@@ -391,6 +393,8 @@ class Device:
             holder = (ctypes.c_float * len(value))(*value)
         elif data_type in (UINT32_VEC2, UINT32_VEC3):
             holder = (ctypes.c_uint32 * len(value))(*value)
+        elif data_type == UINT64_VEC2:
+            holder = (ctypes.c_uint64 * len(value))(*value)
         else:
             raise AnariError(f"Unsupported parameter type {data_type}")
         self.api.anariSetParameter(self.handle, obj, name, data_type, ctypes.byref(holder))

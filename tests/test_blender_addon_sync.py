@@ -1948,7 +1948,8 @@ class SceneSyncTests(unittest.TestCase):
         self.tearDown()
         preferences = SimpleNamespace(anari_folder=FOLDER, backend="", max_users=2, render_rate=30,
                                       app_scale=0.25, render_scale=0.0, near=0.1, far=100.0,
-                                      ambient=0.3, visrtx_materials="physical", max_texture_size="4096")
+                                      ambient=0.3, visrtx_materials="physical", max_texture_size="4096",
+                                      compress_textures=False)
         native_set = anari.Device.set
 
         def offline_set(device, obj, name, data_type, value):

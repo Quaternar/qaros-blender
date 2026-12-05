@@ -14,7 +14,7 @@ import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
-from qaros_anari import anari, blender_support, materials, sync, textures  # noqa: E402
+from qaros_anari import anari, blender_support, block_compression, materials, sync, textures  # noqa: E402
 
 RED = (1.0, 0.0, 0.0, 1.0)
 BLUE = (0.0, 0.0, 1.0, 1.0)
@@ -85,8 +85,11 @@ class TextureDevice:
         self.objects[handle] = {"kind": kind, "subtype": subtype, "parameters": {}, "types": {}}
         return handle
 
-    def array(self, _data_type, _count, _data=None, _item_bytes=None):
-        return self.new("Array")
+    def array(self, data_type, count, data=None, item_bytes=None):
+        handle = self.new("Array")
+        if data is not None and not isinstance(data, list):
+            self.objects[handle]["parameters"].update(type=data_type, count=count, data=bytes(data))
+        return handle
 
     def array2d(self, data_type, width, height, data, item_bytes):
         handle = self.new("Array2D")
@@ -809,6 +812,94 @@ class HdrEmissionTests(unittest.TestCase):
                          (anari.FLOAT32_VEC4, (8, 4), 8 * 4 * 16, 16))
         (material,) = device.of_kind("Material")
         self.assertEqual(device.objects[material]["types"]["emissive"], anari.SAMPLER)
+
+
+COMPRESSED = (block_compression.EXTENSION, block_compression.BC67)
+
+
+class CompressionTests(unittest.TestCase):
+    """Compress textures: images go as compressedImage2D samplers of BC7 (BC6H for HDR emission)
+    blocks where the device lists ANARI_EXT_SAMPLER_COMPRESSED_FORMAT_BC67, else as image2D."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def stream(self, material, extensions=COMPRESSED, compress=True):
+        plane("A", material)
+        bpy.context.view_layer.update()
+        device = TextureDevice(extensions=extensions)
+        mirror = sync.SceneMirror(device, compress_textures=compress)
+        capture = sync.SceneCapture()
+        mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        return device, mirror
+
+    def sampler(self, device):
+        (sampler,) = device.of_kind("Sampler")
+        return device.objects[sampler]
+
+    def test_colour_goes_as_srgb_bc7_blocks(self):
+        device, _mirror = self.stream(textured_material("Tex", image("Checker")))
+        sampler = self.sampler(device)
+        self.assertEqual(sampler["subtype"], "compressedImage2D")
+        parameters, types = sampler["parameters"], sampler["types"]
+        self.assertEqual((parameters["format"], parameters["size"]), ("BC7_SRGB", (8, 4)))
+        self.assertEqual((types["image"], types["size"]), (anari.ARRAY1D, anari.UINT64_VEC2))
+        array = device.objects[parameters["image"]]["parameters"]
+        self.assertEqual((array["type"], array["count"], len(array["data"])), (anari.UINT8, 32, 32))
+        self.assertEqual(sampler["parameters"]["inAttribute"], "attribute0")
+
+    def test_hdr_emission_goes_as_bc6h_blocks(self):
+        glow = image("Glow", colours=((4.0, 0.5, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)), float_buffer=True)
+        device, _mirror = self.stream(emission_material("Glow", glow))
+        self.assertEqual(self.sampler(device)["parameters"]["format"], "BC6H_UFLOAT")
+
+    def test_uncompressed_without_the_preference_or_the_extension(self):
+        for extensions, compress in ((COMPRESSED, False), ((block_compression.EXTENSION,), True), ((), True)):
+            with self.subTest(extensions=extensions, compress=compress):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                device, mirror = self.stream(textured_material("Tex", image("Checker")), extensions, compress)
+                self.assertEqual(self.sampler(device)["subtype"], "image2D")
+                self.assertEqual(mirror.compress_textures, False)
+
+    def test_visgl_needs_the_build_that_updates_compressed_images(self):
+        for extensions, compressed in ((COMPRESSED, False), (COMPRESSED + (block_compression.VISGL_IMAGE_UPDATE,), True)):
+            with self.subTest(extensions=extensions):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                plane("A", textured_material("Tex", image("Checker")))
+                bpy.context.view_layer.update()
+                device = TextureDevice(extensions=extensions)
+                mirror = sync.SceneMirror(device, "visgl", compress_textures=True)
+                mirror.apply(sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True))
+                self.assertEqual(self.sampler(device)["subtype"], "compressedImage2D" if compressed else "image2D")
+
+    def test_sides_that_are_not_whole_blocks_go_uncompressed(self):
+        device, _mirror = self.stream(textured_material("Tex", image("Odd", size=(6, 4))))
+        self.assertEqual(self.sampler(device)["subtype"], "image2D")
+
+    def test_a_repaint_to_another_form_gives_the_material_a_new_sampler(self):
+        device, mirror = self.stream(textured_material("Tex", image("Checker")))
+        (old,) = device.of_kind("Sampler")
+        (identity,) = mirror.images
+        odd = textures.texture_pixels(image("Odd", size=(6, 4)))
+        mirror.add_images({identity: odd})
+        (new,) = device.of_kind("Sampler")
+        self.assertNotEqual(new, old)
+        self.assertEqual(device.objects[new]["subtype"], "image2D")
+        (material,) = device.of_kind("Material")
+        self.assertEqual(device.objects[material]["parameters"]["baseColor"], new)
+        # And back to whole blocks: compressed again.
+        mirror.add_images({identity: textures.texture_pixels(image("Even", size=(8, 8)))})
+        (again,) = device.of_kind("Sampler")
+        self.assertEqual(device.objects[again]["subtype"], "compressedImage2D")
+        self.assertEqual(device.objects[again]["parameters"]["size"], (8, 8))
+
+    def test_a_repaint_of_the_same_form_keeps_the_sampler(self):
+        device, mirror = self.stream(textured_material("Tex", image("Checker")))
+        (sampler,) = device.of_kind("Sampler")
+        (identity,) = mirror.images
+        mirror.add_images({identity: textures.texture_pixels(image("Bigger", size=(16, 8)))})
+        self.assertEqual(device.of_kind("Sampler"), [sampler])
+        self.assertEqual(device.objects[sampler]["parameters"]["size"], (16, 8))
 
 
 class TextureSizeTests(unittest.TestCase):

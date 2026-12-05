@@ -16,7 +16,7 @@ import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
-from qaros_anari import anari, sync  # noqa: E402
+from qaros_anari import anari, block_compression, sync  # noqa: E402
 
 FOLDER = os.getcwd()
 SIZE = 64
@@ -79,11 +79,12 @@ class RenderedTextureTests(unittest.TestCase):
         bpy.context.scene.collection.objects.link(sun)
         bpy.context.view_layer.update()
 
-    def render(self, inspect=None):
-        """The frame as (SIZE, SIZE, RGBA) ints; `inspect(mirror)` runs once the scene is applied."""
+    def render(self, inspect=None, compress=False):
+        """The frame as (SIZE, SIZE, RGBA) ints; `inspect(mirror)` runs once the scene is applied.
+        `compress`: the Compress textures preference."""
         device = self.device
         # The backend qaros chose, as the add-on passes it: an older VisGL leaves normal maps out.
-        mirror = sync.SceneMirror(device, device.property_string("qar.backend"))
+        mirror = sync.SceneMirror(device, device.property_string("qar.backend"), compress_textures=compress)
         mirror.configure_renderer(0.05, (0.0, 0.0, 0.0, 0.0))
         capture = sync.SceneCapture(material_support=mirror.material_support)
         mirror.apply(capture.capture(bpy.context.evaluated_depsgraph_get(), (), True))
@@ -292,6 +293,48 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertAlmostEqual(quarter, dark, delta=3.0, msg="a float image within 1 renders as its constant")
         self.assertGreater(constant, dark + 40, "the constants themselves render alike")
         self.assertAlmostEqual(image, constant, delta=3.0, msg="the image's values above 1 were cut")
+
+    def test_compressed_images_render_as_uncompressed_ones(self):
+        """Compress textures: BC7 colour, BC6H for a float emission image above 1, through the qaros
+        device to the backend, render as the uncompressed images do."""
+        if not block_compression.supported(self.device.extensions(), self.device.property_string("qar.backend")):
+            self.skipTest(f"{BACKEND} takes no BC7 or BC6H images, or keeps the first (an older QAROS)")
+
+        def base_color(tree, shader):
+            node = image_node(tree, halves("Halves", (1, 0, 0, 1), (0, 0, 1, 1)))
+            tree.links.new(node.outputs["Color"], shader.inputs["Base Color"])
+
+        def hdr_emission(tree, shader):
+            shader.inputs["Base Color"].default_value = (0, 0, 0, 1)
+            shader.inputs["Emission Strength"].default_value = 0.25
+            img = bpy.data.images.new("Glow", 8, 8, alpha=True, float_buffer=True)
+            pixels = np.empty((8, 8, 4), dtype=np.float32)
+            pixels[:, :4] = (3.2, 0.4, 0.4, 1.0)
+            pixels[:, 4:] = (0.4, 3.2, 0.4, 1.0)
+            img.pixels.foreach_set(pixels.ravel())
+            tree.links.new(image_node(tree, img).outputs["Color"], shader.inputs["Emission Color"])
+
+        formats = []
+
+        def formats_of(mirror):
+            formats.extend(sorted(f for f in mirror.image_formats.values() if f))
+
+        setups = [("base colour", base_color, "BC7_SRGB")]
+        if self.support.subtype == "physicallyBased":
+            setups.append(("float emission", hdr_emission, "BC6H_UFLOAT"))
+        for name, setup, expected in setups:
+            with self.subTest(name):
+                formats.clear()
+                self.scene(setup)
+                plain = self.render()
+                compressed = self.render(formats_of, compress=True)
+                self.assertEqual(formats, [expected])
+                for region in (self.left, self.right):
+                    difference = np.abs(region(compressed)[:, :, :3].mean(axis=(0, 1))
+                                        - region(plain)[:, :, :3].mean(axis=(0, 1)))
+                    self.assertLess(float(difference.max()), 4.0, f"{difference} {region(compressed)[0, 0]}")
+                self.assertGreater(float(np.abs(self.left(plain) - self.right(plain)).mean()), 40.0,
+                                   "the halves differ")
 
     def test_every_image_input_with_a_flat_normal_map_renders_as_without_it(self):
         """All image inputs on one material: a flat normal map changes nothing. Catches a backend whose

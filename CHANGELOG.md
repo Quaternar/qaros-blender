@@ -8,6 +8,15 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Added
+
+- **Compress textures** preference (off by default; applies when streaming starts): image textures
+  are sent block-compressed (BC7; BC6H for emission images with values above 1), a quarter of the
+  graphics memory, a sixteenth for bright emission images. For scenes with many large images. On
+  VisGL, textures far away shimmer (no smaller mip levels). Needs VisGL or VisRTX from a QAROS that
+  supports it; elsewhere images stay uncompressed. Images are compressed in the background, about
+  0.2 s for a 2048 × 2048 image.
+
 ## [0.9.0] - 2026-12-03
 
 ### Added

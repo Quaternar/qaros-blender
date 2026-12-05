@@ -188,6 +188,17 @@ class Preferences(bpy.types.AddonPreferences):
         default=str(textures.MAX_TEXTURE_SIZE),
         update=lambda prefs, context: STREAMER.apply_max_texture_size(int(prefs.max_texture_size)),
     )
+    compress_textures: bpy.props.BoolProperty(
+        name="Compress textures",
+        description=(
+            "Send image textures block-compressed (BC7, BC6H for bright emission): a quarter of the GPU "
+            "memory, a sixteenth for bright emission, for scenes with many large images. Slightly less "
+            "sharp, and on VisGL distant textures shimmer (no smaller mip levels). Needs a renderer that "
+            "takes compressed images (VisGL, VisRTX); others get uncompressed images. Applies when "
+            "streaming starts"
+        ),
+        default=False,
+    )
     tool: bpy.props.EnumProperty(
         name="Tool",
         description=(
@@ -223,7 +234,9 @@ class Preferences(bpy.types.AddonPreferences):
         row.prop(self, "far")
         layout.prop(self, "ambient")
         layout.prop(self, "visrtx_materials")
-        layout.prop(self, "max_texture_size")
+        row = layout.row()
+        row.prop(self, "max_texture_size")
+        row.prop(self, "compress_textures")
         layout.prop(self, "tool")
         self.draw_controls_panel(layout.box())
 
@@ -716,9 +729,13 @@ class Streamer:
         # Objects outside the app volume are not rendered (qar.volumeCube, polled by the worker).
         self.mirror = SceneMirror(
             device, self.backend, lambda: device.property_matrix("qar.volumeCube"),
-            visrtx_matte=self.visrtx_matte,
+            visrtx_matte=self.visrtx_matte, compress_textures=prefs.compress_textures,
         )
         log(f"renderer: {self.mirror.renderer_subtype}")
+        if prefs.compress_textures:
+            log("textures: block-compressed (BC7, BC6H)" if self.mirror.compress_textures
+                else "textures: uncompressed (this renderer takes no BC7 or BC6H images, or this QAROS "
+                     "is too old to update them on VisGL)")
         log("world: streamed as an hdri light" if self.mirror.environment_support
             else "world: not streamed (the renderer has no hdri light)")
         support = self.mirror.material_support

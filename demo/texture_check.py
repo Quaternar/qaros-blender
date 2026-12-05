@@ -10,7 +10,11 @@ image is generated here or by Blender: no files needed.
 | Torus | an image on Emission Color at strength 3: glows |
 | Screen | an image this script repaints twice a second: a moving bar (repaints reach the stream) |
 
-    blender --python demo/texture_check.py -- [--addon-dir DIR] [--anari-folder DIR] [--backend NAME]"""
+    blender --python demo/texture_check.py -- [--addon-dir DIR] [--anari-folder DIR] [--backend NAME]
+        [--compress]
+
+`--compress` turns on the Compress textures preference: BC7 and BC6H blocks where the backend takes
+them."""
 import math
 import sys
 
@@ -25,7 +29,7 @@ def options(argv):
     def value(name, default=None):
         return args[args.index(name) + 1] if name in args else default
 
-    return value("--addon-dir"), value("--anari-folder"), value("--backend", "visgl")
+    return value("--addon-dir"), value("--anari-folder"), value("--backend", "visgl"), "--compress" in args
 
 
 def generated(name, generated_type, size=1024):
@@ -194,7 +198,7 @@ def material_preview():
                 area.spaces.active.shading.type = "MATERIAL"
 
 
-addon_dir, anari_folder, backend = options(sys.argv)
+addon_dir, anari_folder, backend, compress = options(sys.argv)
 if addon_dir:
     # Blender enabled the installed add-on at startup: unload it, so the checkout's code runs.
     addon_utils.disable("qaros_anari")
@@ -209,5 +213,6 @@ prefs = bpy.context.preferences.addons["qaros_anari"].preferences
 prefs.backend = backend
 if anari_folder:
     prefs.anari_folder = anari_folder
+prefs.compress_textures = compress
 bpy.app.timers.register(repaint, first_interval=5.0, persistent=True)
 print("[texture-check] scene built, add-on enabled", flush=True)
