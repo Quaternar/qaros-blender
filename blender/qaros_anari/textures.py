@@ -168,20 +168,40 @@ class RawTexels:
     values: np.ndarray  # (rows, columns, channels) float32, row 0 at the bottom
     srgb: bool  # 8-bit sRGB, decoded as Cycles decodes it; anything else is taken as linear
 
+    def factor(self, max_size):
+        """Each decoded texel averages factor x factor of these (box_downsample's factor)."""
+        rows, columns = self.values.shape[:2]
+        return max(1, math.ceil(max(rows, columns) / max_size))
+
     def shape(self, max_size):
         """The decoded image's (rows, columns): averaged down to at most `max_size` a side."""
         rows, columns = self.values.shape[:2]
-        factor = math.ceil(max(rows, columns) / max_size)
-        return (rows, columns) if factor <= 1 else (rows // factor, columns // factor)
+        factor = self.factor(max_size)
+        return (rows // factor, columns // factor)
 
     def band(self, start, stop, step=1):
         """Rows `start` to `stop` (every `step`th row and column) as linear float RGBA."""
-        values = self.values[start:stop:step, ::step]
+        return self.linear(self.values[start:stop:step, ::step])
+
+    def linear(self, values):
+        """`values` (some of this image's rows) as linear float RGBA, a copy of their own."""
         pixels = rgba(np.nan_to_num(values, nan=0.0, posinf=HDR_LIMIT, neginf=0.0), values.shape[2])
         pixels = np.array(pixels, dtype=np.float32)  # a copy of its own, whatever rgba returned
         if self.srgb:
             pixels[:, :, :3] = srgb_to_linear(np.clip(pixels[:, :, :3], 0.0, 1.0))
         return pixels
+
+    def rows(self, indices, max_size):
+        """The decoded image's rows `indices` (at shape(max_size)), as `decoded` has them: only the
+        rows of these that they average are decoded."""
+        factor = self.factor(max_size)
+        if factor == 1:
+            return self.linear(self.values[indices])
+        _rows, columns = self.shape(max_size)
+        source = (np.asarray(indices)[:, None] * factor + np.arange(factor)).ravel()
+        pixels = self.linear(self.values[source, :columns * factor])
+        blocks = pixels.reshape(len(indices), factor, columns, factor, 4)
+        return blocks.mean(axis=(1, 3), dtype=np.float64).astype(np.float32)
 
     def decoded(self, max_size, threads=1):
         """The whole image as linear float RGBA, at most `max_size` a side."""
@@ -212,16 +232,26 @@ def resampled(pixels, shape, extension, nearest=False):
     UV square: bilinear (or nearest), wrapping as the sampler's `extension` would."""
     if pixels.shape[:2] == tuple(shape):
         return pixels
-    rows, columns = pixels.shape[:2]
-    v = (np.arange(shape[0], dtype=np.float64) + 0.5) / shape[0] * rows - 0.5
+    return resampled_rows(pixels.__getitem__, pixels.shape[:2], shape, 0, shape[0], extension, nearest)
+
+
+def resampled_rows(read_rows, source_shape, shape, start, stop, extension, nearest=False):
+    """Rows `start` to `stop` of `resampled` for an image of `source_shape` whose rows
+    `read_rows(indices)` gives (sorted, unique indices): only the rows those need are read."""
+    rows, columns = source_shape
+    v = (np.arange(start, stop, dtype=np.float64) + 0.5) / shape[0] * rows - 0.5
     u = (np.arange(shape[1], dtype=np.float64) + 0.5) / shape[1] * columns - 0.5
     if nearest:
         rows_at = wrapped(np.floor(v + 0.5).astype(np.int64), rows, extension)
+        needed, rows_at = np.unique(rows_at, return_inverse=True)
         columns_at = wrapped(np.floor(u + 0.5).astype(np.int64), columns, extension)
-        return pixels[rows_at][:, columns_at]
+        return read_rows(needed)[rows_at][:, columns_at]
     v0, u0 = np.floor(v).astype(np.int64), np.floor(u).astype(np.int64)
     fv, fu = (v - v0)[:, None, None], (u - u0)[None, :, None]
     r0, r1 = wrapped(v0, rows, extension), wrapped(v0 + 1, rows, extension)
+    needed, at = np.unique(np.concatenate([r0, r1]), return_inverse=True)
+    r0, r1 = at[:len(r0)], at[len(r0):]
+    pixels = read_rows(needed)
     c0, c1 = wrapped(u0, columns, extension), wrapped(u0 + 1, columns, extension)
     top = pixels[r0][:, c0] * (1 - fu) + pixels[r0][:, c1] * fu
     bottom = pixels[r1][:, c0] * (1 - fu) + pixels[r1][:, c1] * fu
@@ -359,13 +389,21 @@ def preview_texels(texels):
     return preview
 
 
-def band_reader(raw, interpolation, shape, extension, max_size, threads):
-    """(start, stop) -> those rows of `raw` decoded at `shape`: decoded band by band when the image
-    already has that size (the usual case), else decoded and resampled whole first."""
+def band_reader(raw, interpolation, shape, extension, max_size):
+    """(start, stop) -> those rows of `raw` decoded at `shape`, band by band: the rows of an image
+    of that size, else resampled from the rows of the decoded image the band needs (averaged down
+    first when the image is larger than `max_size`)."""
     if raw.values.shape[:2] == tuple(shape):
         return raw.band
-    whole = resampled(raw.decoded(max_size, threads), shape, extension, interpolation == "nearest")
-    return lambda start, stop: whole[start:stop]
+    nearest = interpolation == "nearest"
+
+    def read_rows(indices):
+        return raw.rows(indices, max_size)
+
+    def read_band(start, stop):
+        return resampled_rows(read_rows, raw.shape(max_size), shape, start, stop, extension, nearest)
+
+    return read_band
 
 
 def resolved_pixels(program, texels, shape, extension, encoding, max_size, border, threads):
@@ -374,7 +412,7 @@ def resolved_pixels(program, texels, shape, extension, encoding, max_size, borde
     the same place)."""
     from . import texel_graph
 
-    readers = {source: band_reader(raw, interpolation, shape, extension, max_size, threads)
+    readers = {source: band_reader(raw, interpolation, shape, extension, max_size)
                for source, (raw, interpolation) in texels.items()}
     linear = np.empty(tuple(shape) + (4,), dtype=np.float32)
 

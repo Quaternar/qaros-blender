@@ -8,6 +8,12 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Fixed
+
+- Nodes on images that mix images of different sizes no longer take about three times as long as
+  one image: a 1024 x 1024 image mixed onto a 4096 x 4096 one shows after about 1.5 s instead of
+  4.5 s.
+
 ## [0.14.1] - 2026-12-05
 
 ### Fixed

@@ -592,26 +592,31 @@ class Evaluation(unittest.TestCase):
 
     def test_bands_on_several_threads_give_the_one_pass_result(self):
         """Decoded, evaluated and encoded band by band (300 rows: bands of 128, the last short), on
-        one thread or four, a smaller second image resampled onto the larger: the same bytes as the
-        whole image at once."""
+        one thread or four, with a second image of another size resampled onto the first band by
+        band (smaller, bilinear or nearest; or larger than the texture size, averaged down first):
+        the same bytes as decoding and resampling whole images at once."""
         rng = np.random.default_rng(4)
         large = textures.RawTexels(rng.random((300, 200, 4), dtype=np.float32), srgb=True)
-        small = textures.RawTexels(rng.random((150, 100, 3), dtype=np.float32), srgb=False)
         a, b = ("image", "A"), ("image", "B")
         table = tuple(tuple(row) for row in rng.random((256, 4)).tolist())
         ramp = ("ramp", table, False, ("lum", ("img", a, "c")), "c")
         program = ("mix", "MULTIPLY", True, False, "c", ("img", b, "a"), ramp, ("img", b, "c"))
-        texels = {a: (large, "linear"), b: (small, "linear")}
-        shape = large.shape(4096)
-        whole = textures.evaluated(program, {s: (raw.decoded(4096), i) for s, (raw, i) in texels.items()},
-                                   shape, "repeat")
-        expected = textures.from_linear(whole, "srgb")
-        for threads in (1, 4):
-            with self.subTest(threads=threads):
-                out = textures.resolved_pixels(program, texels, shape, "repeat", "srgb", 4096, False, threads)
-                self.assertEqual((out.width, out.height, out.clipped), (200, 300, expected.clipped))
-                self.assertEqual(out.data, expected.data)
-                np.testing.assert_allclose(out.mean, expected.mean)
+        cases = (((150, 100, 3), "linear", "repeat", 4096),
+                 ((150, 100, 4), "nearest", "mirrorRepeat", 4096),
+                 ((700, 500, 4), "linear", "clampToEdge", 300))  # 700 rows averaged 3 by 3 to 233
+        for other_shape, interpolation, extension, max_size in cases:
+            other = textures.RawTexels(rng.random(other_shape, dtype=np.float32), srgb=False)
+            texels = {a: (large, "linear"), b: (other, interpolation)}
+            shape = large.shape(max_size)
+            decoded = {s: (raw.decoded(max_size), i) for s, (raw, i) in texels.items()}
+            expected = textures.from_linear(textures.evaluated(program, decoded, shape, extension), "srgb")
+            for threads in (1, 4):
+                with self.subTest(other=other_shape, interpolation=interpolation, threads=threads):
+                    out = textures.resolved_pixels(program, texels, shape, extension, "srgb", max_size, False,
+                                                   threads)
+                    self.assertEqual((out.width, out.height, out.clipped), (200, 300, expected.clipped))
+                    self.assertEqual(out.data, expected.data)
+                    np.testing.assert_allclose(out.mean, expected.mean)
 
 
 if __name__ == "__main__":
