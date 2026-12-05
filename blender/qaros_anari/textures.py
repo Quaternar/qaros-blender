@@ -10,8 +10,10 @@ The exception is an emission image with values above 1 (an EXR or HDR glow map, 
 8-bit texels would cut its bright parts to 1, so it goes as linear 32-bit floats (ANARI
 FLOAT32_VEC4, sixteen bytes a texel) at most MAX_HDR_TEXTURE_SIZE a side. FLOAT16_VEC4 would
 halve that, but VisGL draws a half-float image black (VisRTX reads it)."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import math
+import os
 
 import numpy as np
 
@@ -157,20 +159,52 @@ def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb", border=Fal
     return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, encoding, clipped)
 
 
-def linear_texels(image, max_size=MAX_TEXTURE_SIZE):
-    """The values Blender shades with for `image`: linear float RGBA, row 0 at the bottom, averaged
-    down to at most `max_size` a side; None without pixels. 8-bit sRGB images are decoded as Cycles
-    decodes them; other colour spaces are taken as linear (as texture_pixels does)."""
+@dataclass(frozen=True, eq=False)
+class RawTexels:
+    """An image's pixels as Blender hands them out (`read_texels`, UI thread), to be decoded into
+    the values Blender shades with on any thread (`decoded`): copying them out is fast, decoding
+    a 4096 x 4096 image takes most of a second."""
+
+    values: np.ndarray  # (rows, columns, channels) float32, row 0 at the bottom
+    srgb: bool  # 8-bit sRGB, decoded as Cycles decodes it; anything else is taken as linear
+
+    def shape(self, max_size):
+        """The decoded image's (rows, columns): averaged down to at most `max_size` a side."""
+        rows, columns = self.values.shape[:2]
+        factor = math.ceil(max(rows, columns) / max_size)
+        return (rows, columns) if factor <= 1 else (rows // factor, columns // factor)
+
+    def band(self, start, stop, step=1):
+        """Rows `start` to `stop` (every `step`th row and column) as linear float RGBA."""
+        values = self.values[start:stop:step, ::step]
+        pixels = rgba(np.nan_to_num(values, nan=0.0, posinf=HDR_LIMIT, neginf=0.0), values.shape[2])
+        pixels = np.array(pixels, dtype=np.float32)  # a copy of its own, whatever rgba returned
+        if self.srgb:
+            pixels[:, :, :3] = srgb_to_linear(np.clip(pixels[:, :, :3], 0.0, 1.0))
+        return pixels
+
+    def decoded(self, max_size, threads=1):
+        """The whole image as linear float RGBA, at most `max_size` a side."""
+        rows = self.values.shape[0]
+        pixels = np.empty(self.values.shape[:2] + (4,), dtype=np.float32)
+
+        def decode_band(start, stop):
+            pixels[start:stop] = self.band(start, stop)
+
+        in_bands(rows, decode_band, threads)
+        return box_downsample(pixels, max_size)
+
+
+def read_texels(image):
+    """`image`'s pixels as RawTexels (the UI thread's part of reading it); None without pixels."""
     columns, rows = image.size
     channels = image.channels
     if not columns or not rows or not channels:
         return None
     values = np.empty(columns * rows * channels, dtype=np.float32)
     image.pixels.foreach_get(values)
-    pixels = rgba(np.nan_to_num(values.reshape(rows, columns, channels), nan=0.0, posinf=HDR_LIMIT, neginf=0.0), channels)
-    if not image.is_float and image.colorspace_settings.name == "sRGB":
-        pixels = np.concatenate([srgb_to_linear(np.clip(pixels[:, :, :3], 0.0, 1.0)), pixels[:, :, 3:]], axis=2)
-    return box_downsample(np.ascontiguousarray(pixels, dtype=np.float32), max_size)
+    srgb = not image.is_float and image.colorspace_settings.name == "sRGB"
+    return RawTexels(values.reshape(rows, columns, channels), srgb)
 
 
 def resampled(pixels, shape, extension, nearest=False):
@@ -208,20 +242,58 @@ def from_linear(pixels, encoding, max_size=MAX_TEXTURE_SIZE, border=False):
     `srgb` and `linear` as 8-bit (values above 1 clipped, `clipped` set), `hdr` as float texels
     when any colour exceeds 1, else as `srgb`."""
     pixels = np.nan_to_num(pixels, nan=0.0, posinf=HDR_LIMIT, neginf=0.0)
-    clipped = bool((pixels[:, :, :3] > 1.0 + 0.5 / 255.0).any())
+    return encoded_linear(pixels, above_one(pixels), encoding, max_size, border)
+
+
+def above_one(pixels):
+    """Whether a colour in linear RGBA `pixels` exceeds 1 by more than an 8-bit step."""
+    return bool((pixels[:, :, :3] > 1.0 + 0.5 / 255.0).any())
+
+
+def encoded_linear(pixels, clipped, encoding, max_size, border, threads=1):
+    """from_linear for finite `pixels` whose `clipped` is known; the 8-bit encode runs in row bands
+    on `threads` threads."""
     if encoding == "hdr":
         if clipped:
             return float_pixels(pixels, min(max_size, MAX_HDR_TEXTURE_SIZE), border)
         encoding = "srgb"
-    pixels = box_downsample(np.clip(pixels, 0.0, 1.0), max_size)
+    if max(pixels.shape[:2]) > max_size:
+        pixels = box_downsample(np.clip(pixels, 0.0, 1.0), max_size)
     step = max(1, max(pixels.shape[:2]) // 256)
-    sample = pixels[::step, ::step].astype(np.float64)
+    sample = np.clip(pixels[::step, ::step].astype(np.float64), 0.0, 1.0)
     mean = tuple(float(c) for c in sample.mean(axis=(0, 1)))
-    if encoding == "srgb":
-        pixels = np.concatenate([linear_to_srgb(pixels[:, :, :3]), pixels[:, :, 3:]], axis=2)
-    pixels = bordered(pixels, border)
-    data = np.ascontiguousarray(np.round(pixels * 255.0).astype(np.uint8))
-    return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, encoding, clipped)
+    data = np.empty(pixels.shape, dtype=np.uint8)
+
+    def encode_band(start, stop):
+        band = np.clip(pixels[start:stop], 0.0, 1.0)
+        if encoding == "srgb":
+            band[:, :, :3] = linear_to_srgb(band[:, :, :3])
+        data[start:stop] = np.rint(band * 255.0)
+
+    in_bands(pixels.shape[0], encode_band, threads)
+    data = np.ascontiguousarray(bordered(data, border))
+    return TexturePixels(data.shape[1], data.shape[0], data.tobytes(), mean, encoding, clipped)
+
+
+# Derived textures are evaluated in bands of this many rows: each band's temporaries stay small, and
+# bands run on several threads (numpy releases the GIL inside its loops).
+BAND_ROWS = 128
+
+
+def evaluation_threads():
+    """Threads for one derived texture: half the cores, at most 8, leaving the rest to Blender and
+    the renderer."""
+    return max(1, min(8, (os.cpu_count() or 2) // 2))
+
+
+def in_bands(rows, work, threads):
+    """`work(start, stop)` over bands of BAND_ROWS of `rows` rows, on up to `threads` threads; the
+    results in band order."""
+    bands = [(start, min(start + BAND_ROWS, rows)) for start in range(0, rows, BAND_ROWS)]
+    if threads <= 1 or len(bands) <= 1:
+        return [work(start, stop) for start, stop in bands]
+    with ThreadPoolExecutor(min(threads, len(bands)), thread_name_prefix="qaros-texels") as pool:
+        return list(pool.map(lambda band: work(*band), bands))
 
 
 def as_rgba(result):
@@ -247,21 +319,22 @@ def evaluated(program, texels, shape, extension):
 
 
 class DerivedPixels:
-    """A derived texture's texels, evaluated on the sync worker (`resolve`, before the mirror makes
-    an array of them): a large image through a few nodes takes seconds of numpy, which must not
-    stop Blender. The UI thread only reads the images (as it reads any image) and evaluates a
-    PREVIEW_SIZE preview for `mean`, the input's constant on a backend without samplers."""
+    """A derived texture's texels, decoded and evaluated on the sync worker (`resolve`, before the
+    mirror makes an array of them): a large image through a few nodes takes seconds of numpy, which
+    must not stop Blender. The UI thread only copies the images' pixels out (RawTexels) and
+    evaluates a PREVIEW_SIZE preview for `mean`, the input's constant on a backend without
+    samplers."""
 
     def __init__(self, program, texels, encoding, max_size, border, extension):
         self.program = program
-        self.texels = texels  # source -> (linear RGBA, interpolation); dropped once resolved
+        self.texels = texels  # source -> (RawTexels, interpolation); dropped once resolved
         self.encoding = encoding
         self.max_size = max_size
         self.border = border
         self.extension = extension
-        self.shape = max((read.shape[:2] for read, _i in texels.values()), key=lambda s: s[0] * s[1])
+        self.shape = max((raw.shape(max_size) for raw, _i in texels.values()), key=lambda s: s[0] * s[1])
         preview = (min(self.shape[0], PREVIEW_SIZE), min(self.shape[1], PREVIEW_SIZE))
-        sample = evaluated(program, texels, preview, extension).astype(np.float64)
+        sample = evaluated(program, preview_texels(texels), preview, extension).astype(np.float64)
         self.clipped = bool((sample[:, :, :3] > 1.0 + 0.5 / 255.0).any())
         self.mean = tuple(float(c) for c in np.clip(sample, 0.0, None if encoding == "hdr" else 1.0).mean(axis=(0, 1)))
         self.float_texels = False  # decided when resolved (an HDR emission above 1)
@@ -270,21 +343,60 @@ class DerivedPixels:
     def resolve(self):
         """The TexturePixels, evaluated once (any thread)."""
         if self.resolved is None:
-            result = evaluated(self.program, self.texels, self.shape, self.extension)
-            self.resolved = from_linear(result, self.encoding, self.max_size, self.border)
+            self.resolved = resolved_pixels(self.program, self.texels, self.shape, self.extension,
+                                            self.encoding, self.max_size, self.border, evaluation_threads())
             self.texels = None
         return self.resolved
 
 
+def preview_texels(texels):
+    """`texels` (source -> (RawTexels, interpolation)) decoded at about PREVIEW_SIZE a side, from
+    every so many rows and columns: enough for an average, cheap on the UI thread."""
+    preview = {}
+    for source, (raw, interpolation) in texels.items():
+        step = max(1, max(raw.values.shape[:2]) // PREVIEW_SIZE)
+        preview[source] = (raw.band(0, None, step), interpolation)
+    return preview
+
+
+def band_reader(raw, interpolation, shape, extension, max_size, threads):
+    """(start, stop) -> those rows of `raw` decoded at `shape`: decoded band by band when the image
+    already has that size (the usual case), else decoded and resampled whole first."""
+    if raw.values.shape[:2] == tuple(shape):
+        return raw.band
+    whole = resampled(raw.decoded(max_size, threads), shape, extension, interpolation == "nearest")
+    return lambda start, stop: whole[start:stop]
+
+
+def resolved_pixels(program, texels, shape, extension, encoding, max_size, border, threads):
+    """`program` over `texels` (source -> (RawTexels, interpolation)) at `shape`, encoded: decoded,
+    evaluated and encoded in row bands on `threads` threads (a texel depends only on the texels at
+    the same place)."""
+    from . import texel_graph
+
+    readers = {source: band_reader(raw, interpolation, shape, extension, max_size, threads)
+               for source, (raw, interpolation) in texels.items()}
+    linear = np.empty(tuple(shape) + (4,), dtype=np.float32)
+
+    def evaluate_band(start, stop):
+        band = {source: read(start, stop) for source, read in readers.items()}
+        result = as_rgba(texel_graph.evaluate(program, band))
+        linear[start:stop] = np.nan_to_num(result, nan=0.0, posinf=HDR_LIMIT, neginf=0.0)
+        return above_one(linear[start:stop])
+
+    clipped = any(in_bands(shape[0], evaluate_band, threads))
+    return encoded_linear(linear, clipped, encoding, max_size, border, threads)
+
+
 def derived_pixels(texture, images, max_size=MAX_TEXTURE_SIZE):
-    """A derived TextureReference's DerivedPixels: its images read now (UI thread), its program
-    evaluated over them later. `images` maps image name -> bpy image. (None, image name) when an
-    image has no pixels."""
+    """A derived TextureReference's DerivedPixels: its images' pixels copied now (UI thread), decoded
+    and its program evaluated over them later. `images` maps image name -> bpy image. (None, image
+    name) when an image has no pixels."""
     _kind, program, interpolations = texture.source
     texels = {}
     for source, interpolation in interpolations:
         image = images.get(source[1])
-        read = None if image is None else linear_texels(image, max_size)
+        read = None if image is None else read_texels(image)
         if read is None:
             return None, source[1]
         texels[source] = (read, interpolation)

@@ -69,7 +69,7 @@ def evaluated(reference):
     """A derived reference's program over its images' linear texels, as the capture evaluates it."""
     images = {}
     for source, _interpolation in reference.source[2]:
-        images[source] = textures.linear_texels(bpy.data.images[source[1]])
+        images[source] = textures.read_texels(bpy.data.images[source[1]]).decoded(textures.MAX_TEXTURE_SIZE)
     return texel_graph.evaluate(reference.source[1], images)
 
 
@@ -570,6 +570,39 @@ class Evaluation(unittest.TestCase):
         program = ("math", "POWER", False, (("img", ("image", "A"), "a"), ("k", 0.5)))
         out = textures.as_rgba(texel_graph.evaluate(program, texels))
         np.testing.assert_allclose(out, 0.5)
+
+    def test_table_lookup_is_linear_between_entries_and_truncates_when_constant(self):
+        rng = np.random.default_rng(3)
+        table = rng.random((256, 3), dtype=np.float32)
+        f = np.concatenate([rng.random(1000, dtype=np.float32), [-0.5, 0.0, 1.0, 1.5]])
+        grid = np.linspace(0.0, 1.0, 256)
+        expected = np.stack([np.interp(np.clip(f, 0.0, 1.0), grid, table[:, c]) for c in range(3)], axis=-1)
+        np.testing.assert_allclose(texel_graph.table_lookup(np, table, f, False), expected, atol=1e-5)
+        truncated = table[(np.clip(f, 0.0, 1.0) * 255).astype(np.int64)]
+        np.testing.assert_array_equal(texel_graph.table_lookup(np, table, f, True), truncated)
+
+    def test_bands_on_several_threads_give_the_one_pass_result(self):
+        """Decoded, evaluated and encoded band by band (300 rows: bands of 128, the last short), on
+        one thread or four, a smaller second image resampled onto the larger: the same bytes as the
+        whole image at once."""
+        rng = np.random.default_rng(4)
+        large = textures.RawTexels(rng.random((300, 200, 4), dtype=np.float32), srgb=True)
+        small = textures.RawTexels(rng.random((150, 100, 3), dtype=np.float32), srgb=False)
+        a, b = ("image", "A"), ("image", "B")
+        table = tuple(tuple(row) for row in rng.random((256, 4)).tolist())
+        ramp = ("ramp", table, False, ("lum", ("img", a, "c")), "c")
+        program = ("mix", "MULTIPLY", True, False, "c", ("img", b, "a"), ramp, ("img", b, "c"))
+        texels = {a: (large, "linear"), b: (small, "linear")}
+        shape = large.shape(4096)
+        whole = textures.evaluated(program, {s: (raw.decoded(4096), i) for s, (raw, i) in texels.items()},
+                                   shape, "repeat")
+        expected = textures.from_linear(whole, "srgb")
+        for threads in (1, 4):
+            with self.subTest(threads=threads):
+                out = textures.resolved_pixels(program, texels, shape, "repeat", "srgb", 4096, False, threads)
+                self.assertEqual((out.width, out.height, out.clipped), (200, 300, expected.clipped))
+                self.assertEqual(out.data, expected.data)
+                np.testing.assert_allclose(out.mean, expected.mean)
 
 
 if __name__ == "__main__":

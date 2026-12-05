@@ -8,6 +8,13 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Changed
+
+- **Nodes on images** stream about four times sooner after an edit: a Color Ramp and Hue/Saturation
+  on a 4096 × 4096 image shows after about 2 s instead of 7 s, a 2048 × 2048 one after 0.4 s. The
+  image is worked out on up to 8 cores in the background, and Blender no longer pauses for it (it
+  paused up to about a second for a 4096 × 4096 image).
+
 ## [0.13.0] - 2026-12-05
 
 ### Added
