@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-05
+
 ### Added
 
 - **Transmission** and **Thin Film** stream: Transmission Weight (a constant or an image) shows glass
