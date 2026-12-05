@@ -610,34 +610,32 @@ def displacement_reference(material, shader):
     """(TextureReference for Normal or None, warning or None): the Material Output's Displacement
     drawn as Cycles draws it in Bump Only, a bump of its Height by its Scale, when nothing feeds the
     Principled Normal (a Normal Map there hides it in Cycles too). Displacement and Both move the
-    geometry too, which the stream does not."""
+    geometry too, which the stream does not. Unsupported when it cannot be drawn so (a Normal bake
+    can still draw it)."""
     output = material_output(material.node_tree)
     socket = None if output is None else output.inputs.get("Displacement")
     if socket is None or not socket.is_linked:
         return None, None
-    try:
-        found = upstream(socket)
-        if found is None:
+    found = upstream(socket)
+    if found is None:
+        return None, None
+    node = found[0]
+    if node.type != "DISPLACEMENT":
+        raise Unsupported(f"{node.bl_label} into Displacement is not streamed; only a Displacement node is")
+    if node.inputs["Normal"].is_linked:
+        raise Unsupported("a Displacement with a linked Normal")
+    if not node.inputs["Height"].is_linked:
+        return None, None  # a constant height moves the surface, it does not bend its normal
+    normal = through_flat_bumps(shader.inputs.get("Normal"))
+    if normal is not None and normal.is_linked:
+        found = upstream(normal)
+        if found is not None and found[0].type == "NORMAL_MAP":
+            # Cycles builds a Normal Map's normal from the mesh's own, not the displaced one: the
+            # displacement does not show where a Normal Map feeds Normal.
             return None, None
-        node = found[0]
-        if node.type != "DISPLACEMENT":
-            raise Unsupported(f"{node.bl_label} into Displacement is not streamed; only a Displacement node is")
-        if node.inputs["Normal"].is_linked:
-            raise Unsupported("a Displacement with a linked Normal")
-        if not node.inputs["Height"].is_linked:
-            return None, None  # a constant height moves the surface, it does not bend its normal
-        normal = through_flat_bumps(shader.inputs.get("Normal"))
-        if normal is not None and normal.is_linked:
-            found = upstream(normal)
-            if found is not None and found[0].type == "NORMAL_MAP":
-                # Cycles builds a Normal Map's normal from the mesh's own, not the displaced one: the
-                # displacement does not show where a Normal Map feeds Normal.
-                return None, None
-            raise Unsupported(f"it is not combined with the {found[0].bl_label} feeding Normal")
-        reference = bump_reference(node.inputs["Height"], constant_input_value(node, "Scale"), 1.0, None,
-                                   object_space=node.space == "OBJECT")
-    except Unsupported as reason:
-        return None, f"Displacement is linked; {reason}; the surface is drawn without it."
+        raise Unsupported(f"it is not combined with the {found[0].bl_label} feeding Normal")
+    reference = bump_reference(node.inputs["Height"], constant_input_value(node, "Scale"), 1.0, None,
+                               object_space=node.space == "OBJECT")
     if displacement_method(material) != "BUMP":
         return reference, ("Displacement is drawn as a bump only (Bump Only); the geometry is not displaced. "
                            "A Displace modifier displaces it.")
@@ -654,9 +652,11 @@ def baked_reference(key, socket, encoding, material_name):
     )
 
 
-def fallback_texture(key, socket, kind, encoding, reason, bake):
+def fallback_texture(key, socket, kind, encoding, reason, bake, shader_socket=None):
     """(TextureReference or None, why not) for an input the sampler alone cannot follow
-    (`reason`): evaluated per texel, else baked when the material opts in (`bake`: its name)."""
+    (`reason`): evaluated per texel, else baked when the material opts in (`bake`: its name).
+    `shader_socket` is the Principled input itself when `socket` is further up (under flat Bumps):
+    a Normal bake bakes the whole material's normal."""
     if isinstance(reason, UnreadableImage):
         return None, str(reason)
     try:
@@ -664,16 +664,22 @@ def fallback_texture(key, socket, kind, encoding, reason, bake):
     except Unsupported as derived:
         if "read no image" not in str(derived) and "only a tangent-space" not in str(derived):
             reason = derived
-    if kind == "normal" or isinstance(reason, UnreadableImage):
+    if isinstance(reason, UnreadableImage):
         return None, str(reason)
-    from .baking import bake_class
+    return baked_fallback(key, shader_socket or socket, encoding, reason, bake)
+
+
+def baked_fallback(key, socket, encoding, reason, bake):
+    """(baked TextureReference or None, why not) for the Principled input `socket` nothing else
+    follows (`reason`), when the material opts in (`bake`: its name)."""
+    from .baking import input_bake_class
 
     try:
         if bake is not None:
             return baked_reference(key, socket, encoding, bake), None
     except Unsupported as unbaked:
         return None, f"{reason} ({unbaked})" if "cannot be baked" in str(unbaked) else str(reason)
-    if bake_class(socket).bakeable:
+    if input_bake_class(key, socket).bakeable:
         return None, f"{reason}; Bake Unsupported Inputs (Material > QAROS) bakes it"
     return None, str(reason)
 
@@ -714,7 +720,7 @@ def principled_textures(shader, warnings, bake=None):
             uv_map, in_transform = vector_chain(texture)
         except Unsupported as reason:
             reported.add(key)
-            reference, why = fallback_texture(key, socket, kind, encoding, reason, bake)
+            reference, why = fallback_texture(key, socket, kind, encoding, reason, bake, shader.inputs.get(socket_name))
             if reference is None:
                 warnings.append(f"{socket_name} is linked; {why}; using its constant value.")
             else:

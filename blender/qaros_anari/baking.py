@@ -7,7 +7,8 @@ Bake Unsupported Inputs).
 |---|---|
 | Procedural textures, texture coordinates other than UV, geometry, attributes | yes, Emit pass |
 | Depends on the view or the lights (Fresnel, Layer Weight, Light Path, ...) | never: a bake would freeze one view |
-| Normal input | no: Normal Map and Bump bakes are not done here |
+| Normal input and the Material Output's Displacement (Bump, Object-space Normal Map, procedural heights) | yes, tangent-space Normal pass, always on the object |
+| A Normal Map in World space | never: the result changes as the object turns |
 
 - **Where:** a copy of the object (its evaluated mesh, only the faces of the material) and of the
   material, in a temporary scene, the input wired into an Emission shader. The user's scene,
@@ -66,7 +67,8 @@ def bake_inputs_property():
         name="Bake Unsupported Inputs",
         description=(
             "Bake inputs the stream cannot follow (procedural textures, coordinates other than UV maps, "
-            "geometry and attributes) into images with Cycles. Blender waits for each bake, which runs "
+            "geometry and attributes, Object-space normal maps, procedural bump and displacement) into "
+            "images with Cycles. Blender waits for each bake, which runs "
             "again after the material's nodes change. Needs a UV map; a material on several objects is "
             "baked only when its nodes do not depend on the object"
         ),
@@ -193,18 +195,64 @@ def graph_fingerprint(socket):
     return hashlib.sha1(repr(state).encode("utf-8")).hexdigest()[:16]
 
 
+WORLD_SPACES = {"WORLD", "BLENDER_WORLD"}
+
+
+def normal_sockets(shader):
+    """What a Normal bake bakes for the Principled `shader`: its Normal input, and the Material
+    Output's Displacement when linked (Cycles bends the normal by it in Bump Only)."""
+    from .texture_graph import material_output
+
+    sockets = [shader.inputs["Normal"]]
+    output = material_output(shader.id_data)
+    displacement = None if output is None else output.inputs.get("Displacement")
+    if displacement is not None and displacement.is_linked:
+        sockets.append(displacement)
+    return sockets
+
+
+def normal_bake_class(sockets):
+    """Whether the normal the `sockets` (normal_sockets) give can be baked: in tangent space it
+    always depends on the object (its UV layout and size), and never for a World-space Normal Map."""
+    if not any(socket.is_linked for socket in sockets):
+        return BakeClass(False)
+    for socket in sockets:
+        cls = bake_class(socket)
+        if cls.reason is not None:
+            return cls
+        for node, _outputs in graph_nodes(socket):
+            if node.type == "NORMAL_MAP" and node.space in WORLD_SPACES:
+                return BakeClass(False, reason="a Normal Map in World space changes as the object turns; "
+                                               "it cannot be baked")
+    return BakeClass(True, object_dependent=True)
+
+
+def bake_sockets(key, socket):
+    """The sockets a bake of input `key` (fed through `socket`) depends on."""
+    return normal_sockets(socket.node) if key == "normal" else [socket]
+
+
+def sockets_fingerprint(sockets):
+    return graph_fingerprint(sockets[0]) if len(sockets) == 1 else hashlib.sha1(
+        "".join(graph_fingerprint(socket) for socket in sockets).encode("utf-8")).hexdigest()[:16]
+
+
+def input_bake_class(key, socket):
+    return normal_bake_class(bake_sockets(key, socket)) if key == "normal" else bake_class(socket)
+
+
 def baked_source(material_name, key, socket):
     """The TextureReference source of a baked input: ("baked", material, input key, fingerprint,
     object dependent, names of the images it reads); Unsupported with the reason it cannot be."""
-    found = upstream(socket)
-    if found is None:
+    sockets = bake_sockets(key, socket)
+    if not any(upstream(s) is not None for s in sockets):
         raise Unsupported("nothing to bake")
-    cls = bake_class(socket)
+    cls = input_bake_class(key, socket)
     if not cls.bakeable:
         raise Unsupported(cls.reason or "its nodes give a constant")
-    images = tuple(sorted({node.image.name for node, _outputs in graph_nodes(socket)
+    images = tuple(sorted({node.image.name for s in sockets for node, _outputs in graph_nodes(s)
                            if node.type == "TEX_IMAGE" and node.image is not None}))
-    return ("baked", material_name, key, graph_fingerprint(socket), cls.object_dependent, images)
+    return ("baked", material_name, key, sockets_fingerprint(sockets), cls.object_dependent, images)
 
 
 def source_images(source):
@@ -301,9 +349,9 @@ def bake_input(scene, depsgraph, source, size=DEFAULT_BAKE_SIZE, samples=BAKE_SA
     if shader is None:
         return None, None, reason
     socket = shader.inputs.get(SOCKETS[key])
-    if socket is None or not socket.is_linked:
+    if socket is None or not any(s.is_linked for s in bake_sockets(key, socket)):
         return None, None, "the input is no longer linked"
-    if graph_fingerprint(socket) != fingerprint:
+    if sockets_fingerprint(bake_sockets(key, socket)) != fingerprint:
         return None, None, "superseded"
     users = mesh_users(scene, material)
     if not users:
@@ -311,15 +359,16 @@ def bake_input(scene, depsgraph, source, size=DEFAULT_BAKE_SIZE, samples=BAKE_SA
     if len(users) > 1 and object_dependent:
         return None, None, (f"the material is on {len(users)} objects and its nodes depend on the object; "
                             "a bake needs it on one object")
-    return BakeRun(material, socket, users[0], size, samples).run(depsgraph)
+    return BakeRun(material, socket, users[0], size, samples, normal=key == "normal").run(depsgraph)
 
 
 class BakeRun:
     """One bake in a temporary scene; everything it creates is removed again."""
 
-    def __init__(self, material, socket, obj, size, samples):
+    def __init__(self, material, socket, obj, size, samples, normal=False):
         self.material = material
         self.socket_name = socket.name
+        self.normal = normal  # a tangent-space Normal bake of the material as it is, not an Emit bake
         self.obj = obj
         self.size = size
         self.samples = samples
@@ -390,12 +439,14 @@ class BakeRun:
         shader, reason = principled_shader(tree)
         if shader is None:
             return None, None, reason
-        link = next(link for link in shader.inputs[self.socket_name].links if not link.is_muted)
-        output = next(n for n in tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output and n.target == "ALL")
-        emission = tree.nodes.new("ShaderNodeEmission")
-        emission.inputs["Strength"].default_value = 1.0
-        tree.links.new(link.from_socket, emission.inputs["Color"])
-        tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+        if not self.normal:
+            link = next(link for link in shader.inputs[self.socket_name].links if not link.is_muted)
+            output = next(n for n in tree.nodes
+                          if n.type == "OUTPUT_MATERIAL" and n.is_active_output and n.target == "ALL")
+            emission = tree.nodes.new("ShaderNodeEmission")
+            emission.inputs["Strength"].default_value = 1.0
+            tree.links.new(link.from_socket, emission.inputs["Color"])
+            tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
         image = self.new("images", bpy.data.images.new(PREFIX, self.size, self.size, alpha=False, float_buffer=True))
         image.colorspace_settings.name = "Non-Color"
         target = tree.nodes.new("ShaderNodeTexImage")
@@ -408,7 +459,9 @@ class BakeRun:
         margin = max(2, self.size // 128)
         with bpy.context.temp_override(scene=scene, view_layer=layer, active_object=copy, object=copy,
                                        selected_objects=[copy], selected_editable_objects=[copy]):
-            result = bpy.ops.object.bake(type="EMIT", margin=margin, margin_type="EXTEND", use_clear=True,
+            # The Normal pass in tangent space: the frame the stream's normal maps are drawn in.
+            kind = {"type": "NORMAL", "normal_space": "TANGENT"} if self.normal else {"type": "EMIT"}
+            result = bpy.ops.object.bake(**kind, margin=margin, margin_type="EXTEND", use_clear=True,
                                          target="IMAGE_TEXTURES", save_mode="INTERNAL")
         if "FINISHED" not in result:
             return None, None, "Cycles did not finish the bake"

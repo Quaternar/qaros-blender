@@ -316,6 +316,98 @@ class Descriptions(unittest.TestCase):
                         description.warnings)
 
 
+class NormalBakes(unittest.TestCase):
+    """What neither a sampler nor a derived bump follows, baked with Cycles' tangent-space Normal
+    pass when the material opts in (Bake Unsupported Inputs)."""
+
+    def object_space_map(self, scene, space="OBJECT", rgba=None):
+        n = np.array((0.3, -0.2, 0.93))
+        n /= np.linalg.norm(n)
+        rgba = rgba or tuple(n * 0.5 + 0.5) + (1.0,)
+        image = float_image("Object normals", np.tile(np.array(rgba, dtype=np.float32), (SIZE, SIZE, 1)))
+        texture = scene.node("ShaderNodeTexImage")
+        texture.image = image
+        node = scene.node("ShaderNodeNormalMap")
+        node.space = space
+        scene.link(texture.outputs["Color"], node.inputs["Color"])
+        scene.link(node.outputs["Normal"], scene.principled.inputs["Normal"])
+        return n
+
+    def description(self, scene, bake):
+        scene.material.qaros_bake_inputs = bake
+        return materials.material_description(scene.material)
+
+    def baked_pixels(self, scene, reference):
+        bpy.context.view_layer.update()
+        pixels, obj, reason = baking.bake_input(bpy.context.scene, bpy.context.evaluated_depsgraph_get(),
+                                                reference.source, size=SIZE, samples=4)
+        self.assertIsNotNone(pixels, reason)
+        self.assertEqual(obj, scene.obj.name)
+        return pixels
+
+    def test_object_space_normal_map_is_baked_into_tangent_space(self):
+        """On a plane lying in XY, object space is its tangent space: the bake gives the map's normal."""
+        scene = Scene()
+        n = self.object_space_map(scene)
+        description = self.description(scene, False)
+        self.assertIsNone(description.texture("normal"))
+        self.assertTrue(any("Bake Unsupported Inputs" in w for w in description.warnings), description.warnings)
+        reference = self.description(scene, True).texture("normal")
+        self.assertEqual(reference.source[:3], ("baked", "M", "normal"))
+        self.assertTrue(reference.source[4], "a Normal bake depends on the object")
+        pixels = self.baked_pixels(scene, reference)
+        np.testing.assert_allclose(pixels[INNER][..., :3], np.broadcast_to(n * 0.5 + 0.5, pixels[INNER][..., :3].shape),
+                                   atol=0.01)
+
+    def test_world_space_normal_map_is_not_baked(self):
+        scene = Scene()
+        self.object_space_map(scene, space="WORLD")
+        description = self.description(scene, True)
+        self.assertIsNone(description.texture("normal"))
+        self.assertTrue(any("World space changes as the object turns" in w for w in description.warnings),
+                        description.warnings)
+
+    def test_procedural_bump_is_baked_as_cycles_bakes_it(self):
+        scene = Scene()
+        bump = scene.bump(distance=0.2)
+        noise = scene.node("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 3.0
+        coordinates = scene.node("ShaderNodeTexCoord")
+        scene.link(coordinates.outputs["UV"], noise.inputs["Vector"])
+        scene.link(noise.outputs["Fac"], bump.inputs["Height"])
+        reference = self.description(scene, True).texture("normal")
+        self.assertEqual(reference.source[0], "baked")
+        pixels = self.baked_pixels(scene, reference)
+        theirs = cycles_normals(scene.obj, scene.material)
+        self.assertGreater(np.abs(theirs[INNER] - 0.5)[..., :2].max(), 0.02, "the noise bends the normal")
+        np.testing.assert_allclose(pixels[INNER][..., :3], theirs[INNER], atol=0.03)
+
+    def test_procedural_displacement_is_baked(self):
+        scene = Scene()
+        node = scene.displacement()
+        noise = scene.node("ShaderNodeTexNoise")
+        scene.link(noise.outputs["Fac"], node.inputs["Height"])
+        description = self.description(scene, True)
+        reference = description.texture("normal")
+        self.assertIsNotNone(reference, description.warnings)
+        self.assertEqual(reference.source[:3], ("baked", "M", "normal"))
+        self.assertFalse([w for w in description.warnings if "Displacement is linked" in w], description.warnings)
+        without = self.description(scene, False)
+        self.assertTrue(any("Displacement is linked" in w and "Bake Unsupported Inputs" in w for w in without.warnings),
+                        without.warnings)
+
+    def test_displacement_under_a_bump_is_baked_together(self):
+        scene = Scene()
+        scene.bump()
+        scene.displacement()
+        reference = self.description(scene, True).texture("normal")
+        self.assertEqual(reference.source[0], "baked")
+        before = reference.source[3]
+        scene.tree.nodes["Displacement"].inputs["Scale"].default_value = 0.5
+        self.assertNotEqual(self.description(scene, True).texture("normal").source[3], before,
+                            "a displacement edit bakes again")
+
+
 class UvScale(unittest.TestCase):
     """The capture gives each bumped material the world length of one UV unit on its meshes."""
 

@@ -15,6 +15,9 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
   normal map with Blender's strength, distance, invert and Mapping. A Bump over a Normal Map bends
   that normal map. Displacement shows as Cycles' Bump Only; with Displacement or Both the geometry
   stays flat, with a note. Before, both were left out and the surface was drawn flat.
+- **Bake Unsupported Inputs** now bakes **Normal** too, with Cycles' tangent-space Normal pass: an
+  Object-space Normal Map, a Bump or Displacement with a procedural height, and Displacement under a
+  Bump. A World-space Normal Map is never baked (it changes as the object turns).
 
 ## [0.14.2] - 2026-12-05
 

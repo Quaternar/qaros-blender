@@ -170,6 +170,21 @@ def scaled(texture, factor):
                    out_offset=outer.offset if any(outer.offset) else None)
 
 
+def displacement(material, shader, bake):
+    """(TextureReference for Normal or None, warning or None) for the Material Output's
+    Displacement: a derived bump, else (`bake`: the material opts in) a Normal bake of the whole
+    material."""
+    from .texture_graph import Unsupported, baked_fallback, displacement_reference
+
+    try:
+        return displacement_reference(material, shader)
+    except Unsupported as reason:
+        reference, why = baked_fallback("normal", shader.inputs["Normal"], "linear", reason, bake)
+    if reference is not None:
+        return reference, None
+    return None, f"Displacement is linked; {why}; the surface is drawn without it."
+
+
 def material_description(material):
     """Copy the connected shader's constants, without retaining Blender data or evaluating links."""
     if material is None:
@@ -195,14 +210,14 @@ def material_description(material):
     bake = material.name if getattr(material, "qaros_bake_inputs", False) else None
     textures, reported = principled_textures(node, warnings, bake)
     textures = dict(textures)
-    from .texture_graph import displacement_reference
-
-    # Material Output > Displacement, drawn as a bump over whatever feeds Normal (it includes that).
-    displaced, note = displacement_reference(material, node)
-    if displaced is not None:
-        textures["normal"] = displaced
-    if note is not None:
-        warnings.append(note)
+    # Material Output > Displacement, drawn as a bump (a Normal bake already holds it).
+    normal = textures.get("normal")
+    if normal is None or normal.source[0] != "baked":
+        displaced, note = displacement(material, node, bake)
+        if displaced is not None:
+            textures["normal"] = displaced
+        if note is not None:
+            warnings.append(note)
 
     def sink(key):
         """Where a linked input's "is linked" warning goes: nowhere when it was reported already."""
