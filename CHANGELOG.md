@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-05
+
 ### Added
 
 - **Coat** and **Sheen** stream: Coat Weight and Coat Roughness, Sheen Weight × Sheen Tint and Sheen
