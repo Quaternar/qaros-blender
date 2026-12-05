@@ -16,8 +16,10 @@ reads are the ones that fit that form exactly:
 | Mix (Color, Mix or Multiply) with a constant factor and a constant other colour | `outTransform` scale, `outOffset` |
 | Normal Map (Tangent space) into Normal | the image as a tangent-space normal map |
 
-Anything else (ramps, math, procedural textures, a linked factor) is not evaluated: the input keeps
-its constant fallback and the reason is reported."""
+Anything else is not repeated by the sampler. The input then streams a texture of its own:
+the graph evaluated per texel when it reads only UV-mapped images (texel_graph.py), else, when the
+material opts in, a Cycles bake (baking.py); failing both it keeps its constant fallback and the
+reason is reported."""
 from dataclasses import dataclass
 import math
 
@@ -135,6 +137,10 @@ def row_affine(weights):
 
 class Unsupported(Exception):
     """A node the sampler cannot repeat; its message is the warning."""
+
+
+class UnreadableImage(Unsupported):
+    """The image itself cannot stream (none set, an image sequence): no evaluation or bake helps."""
 
 
 def upstream(socket):
@@ -469,9 +475,76 @@ def mapping_matrix(node):
     raise Unsupported(f"a Mapping of type {node.vector_type.title()}")
 
 
-def principled_textures(shader, warnings):
+def derived_reference(key, socket, kind, encoding):
+    """A TextureReference whose pixels are the graph feeding `socket` evaluated per texel
+    (texel_graph), or Unsupported. A Normal input takes the program behind its Normal Map's Color."""
+    from .texel_graph import texel_program
+
+    strength = None
+    uv_override = ""
+    if kind == "normal":
+        found = upstream(socket)
+        if found is None or found[0].type != "NORMAL_MAP" or found[0].space != "TANGENT":
+            raise Unsupported("only a tangent-space Normal Map into Normal is evaluated")
+        node = found[0]
+        uv_override = node.uv_map
+        value = node.inputs.get("Strength")
+        if value is not None and not value.is_linked and abs(float(value.default_value) - 1.0) > 1e-6:
+            strength = normal_strength(max(0.0, float(value.default_value)))
+        socket, kind = node.inputs["Color"], "colour"
+    program, leaf = texel_program(socket, kind)
+    uv_map, in_transform, extension = leaf.read
+    return TextureReference(
+        source=("derived", program, tuple(sorted(leaf.images.items()))),
+        uv_map=uv_map or uv_override,
+        interpolation="linear" if "linear" in leaf.images.values() else "nearest",
+        extension=extension,
+        encoding="hdr" if key == "emission" else encoding,
+        in_transform=in_transform,
+        out_transform=None if strength is None else column_major(strength.matrix),
+        out_offset=None if strength is None else strength.offset,
+    )
+
+
+def baked_reference(key, socket, encoding, material_name):
+    """A TextureReference whose pixels a Cycles bake gives (baking.py), or Unsupported."""
+    from .baking import baked_source
+
+    return TextureReference(
+        source=baked_source(material_name, key, socket),
+        encoding="hdr" if key == "emission" else encoding,
+    )
+
+
+def fallback_texture(key, socket, kind, encoding, reason, bake):
+    """(TextureReference or None, why not) for an input the sampler alone cannot follow
+    (`reason`): evaluated per texel, else baked when the material opts in (`bake`: its name)."""
+    if isinstance(reason, UnreadableImage):
+        return None, str(reason)
+    try:
+        return derived_reference(key, socket, kind, encoding), None
+    except Unsupported as derived:
+        if "read no image" not in str(derived) and "only a tangent-space" not in str(derived):
+            reason = derived
+    if kind == "normal" or isinstance(reason, UnreadableImage):
+        return None, str(reason)
+    from .baking import bake_class
+
+    try:
+        if bake is not None:
+            return baked_reference(key, socket, encoding, bake), None
+    except Unsupported as unbaked:
+        return None, f"{reason} ({unbaked})" if "cannot be baked" in str(unbaked) else str(reason)
+    if bake_class(socket).bakeable:
+        return None, f"{reason}; Bake Unsupported Inputs (Material > QAROS) bakes it"
+    return None, str(reason)
+
+
+def principled_textures(shader, warnings, bake=None):
     """((input key, TextureReference), ...) for every Principled input an image feeds, and the input
-    keys whose link was reported here (their constant fallback needs no second warning)."""
+    keys whose link was reported here (their constant fallback needs no second warning). Inputs a
+    sampler cannot follow are evaluated per texel (texel_graph) or, with `bake` (the material's
+    name, when it opts in), baked with Cycles (baking.py)."""
     from .textures import image_kind  # imports numpy, which plain-Python readers of this module lack
     from .world import image_source  # world holds the image helpers; imported late, it is heavy
 
@@ -494,14 +567,18 @@ def principled_textures(shader, warnings):
             texture, _output, affine = chain
             image = texture.image
             if image is None:
-                raise Unsupported("its Image Texture has no image")
+                raise UnreadableImage("its Image Texture has no image")
             streamed, note = image_kind(image)
             if not streamed:
-                raise Unsupported(note)
+                raise UnreadableImage(note)
             uv_map, in_transform = vector_chain(texture)
         except Unsupported as reason:
-            warnings.append(f"{socket_name} is linked; {reason}; using its constant value.")
             reported.add(key)
+            reference, why = fallback_texture(key, socket, kind, encoding, reason, bake)
+            if reference is None:
+                warnings.append(f"{socket_name} is linked; {why}; using its constant value.")
+            else:
+                found.append((key, reference))
             continue
         if note:
             warnings.append(f"{socket_name}: {note}.")

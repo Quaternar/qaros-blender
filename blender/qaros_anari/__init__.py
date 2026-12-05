@@ -13,7 +13,7 @@ import time
 import bpy
 from bpy.app.handlers import persistent
 
-from . import anari, blender_panels, blender_support, shading, targets, textures, usd_import
+from . import anari, baking, blender_panels, blender_support, shading, targets, textures, usd_import
 from .hub_launch import (
     AutoStartOnce,
     StopRequestWatcher,
@@ -188,6 +188,17 @@ class Preferences(bpy.types.AddonPreferences):
         default=str(textures.MAX_TEXTURE_SIZE),
         update=lambda prefs, context: STREAMER.apply_max_texture_size(int(prefs.max_texture_size)),
     )
+    bake_size: bpy.props.EnumProperty(
+        name="Bake size",
+        description=(
+            "Side, in pixels, of the image a material input is baked into with Cycles (Material > QAROS > "
+            "Bake Unsupported Inputs). Larger is sharper but takes longer: Blender waits for each bake"
+        ),
+        items=tuple((str(size), str(size), f"{size} x {size} pixels", index)
+                    for index, size in enumerate(baking.BAKE_SIZES)),
+        default=str(baking.DEFAULT_BAKE_SIZE),
+        update=lambda prefs, context: STREAMER.apply_bake_size(int(prefs.bake_size)),
+    )
     compress_textures: bpy.props.BoolProperty(
         name="Compress textures",
         description=(
@@ -237,6 +248,7 @@ class Preferences(bpy.types.AddonPreferences):
         row = layout.row()
         row.prop(self, "max_texture_size")
         row.prop(self, "compress_textures")
+        layout.prop(self, "bake_size")
         layout.prop(self, "tool")
         self.draw_controls_panel(layout.box())
 
@@ -490,6 +502,7 @@ class Streamer:
         self.repainted_images = set()  # images changed since the last flush_repaints
         # One bound method: bpy.app.timers tells a registered timer by the callable's identity.
         self.flush_repaints_timer = self.flush_repaints
+        self.run_bakes_timer = self.run_bakes
         self.error = None
         self.switching = None  # the Switch waiting for the new back end; the old one keeps streaming
         self.switch_error = None  # why the last Renderer switch fell back (the old one still streams)
@@ -749,12 +762,14 @@ class Streamer:
         self.mirror.configure_renderer(prefs.ambient, (0.0, 0.0, 0.0, 0.0))
         self.capture = SceneCapture(lambda warning: log(warning), support)
         self.capture.max_texture_size = int(prefs.max_texture_size)
+        self.capture.bake_size = int(prefs.bake_size)
         self.capture.shading = wanted_shading()
         log(f"shading: {shading.LABELS[self.capture.shading.mode]}")
         self.scene_name = context.scene.name
         # Applied here: nothing renders yet, so nothing holds the scene lock. Later syncs go
         # through the worker, so the UI thread never waits for a target's render.
         self.mirror.apply(self.capture.capture(context.evaluated_depsgraph_get(), (), True))
+        self.schedule_bakes()
         self.worker = SyncWorker(self.mirror, lambda error: log(f"sync failed: {error!r}"))
         self.selection = None
         self.follow_selection()
@@ -782,8 +797,53 @@ class Streamer:
         if not self.capture.set_max_texture_size(size):
             return
         log(f"texture size: at most {size} pixels a side")
+        self.capture_materials()
+
+    def apply_bake_size(self, size):
+        """Hands a changed Bake size preference to the running stream: every bake runs again at it."""
+        if not self.running or self.stopping or self.capture is None:
+            return
+        if not self.capture.set_bake_size(size):
+            return
+        log(f"bake size: {size} x {size} pixels")
+        self.capture_materials()
+
+    def capture_materials(self):
+        """Captures every material again (their images and bakes as they are now) for the worker."""
         depsgraph = bpy.context.evaluated_depsgraph_get()
         self.worker.submit(self.capture.capture(depsgraph, (), False, material_descriptions(bpy.data.materials)))
+        self.schedule_bakes()
+
+    def schedule_bakes(self):
+        """Starts the bake timer when a capture asked for bakes (baking.py)."""
+        if self.capture is None or not self.capture.bakes.pending:
+            return
+        if not bpy.app.timers.is_registered(self.run_bakes_timer):
+            bpy.app.timers.register(self.run_bakes_timer, first_interval=baking.BAKE_SECONDS)
+
+    def run_bakes(self):
+        """Runs one pending bake per tick, once nothing asked for one for BAKE_SECONDS: each blocks
+        Blender, so a slider drag bakes once, at its end."""
+        if not self.running or self.stopping or self.capture is None:
+            return None
+        bakes = self.capture.bakes
+        if not bakes.pending:
+            return None
+        if not bakes.due():
+            return baking.BAKE_SECONDS
+        identity, source = bakes.take()
+        scene = bpy.data.scenes.get(self.scene_name or "") or bpy.context.scene
+        started = time.monotonic()
+        pixels, obj, reason = baking.bake_input(
+            scene, bpy.context.evaluated_depsgraph_get(), source, self.capture.bake_size)
+        label = f"{source[1]} {baking.SOCKETS.get(source[2], source[2])}"
+        if pixels is not None:
+            log(f"baked {label} on {obj} in {time.monotonic() - started:.1f} s")
+        elif reason != "superseded":
+            log(f"could not bake {label}: {reason}")
+        if self.capture.store_bake(identity, pixels, obj, reason):
+            self.capture_materials()
+        return 0.05 if bakes.pending else None
 
     def apply_targets(self, choice):
         """Hands a changed Streams to choice to the running device: its next commit stops the
@@ -897,6 +957,8 @@ class Streamer:
         return None
 
     def release(self):
+        if bpy.app.timers.is_registered(self.run_bakes_timer):
+            bpy.app.timers.unregister(self.run_bakes_timer)
         if self.worker is not None:
             self.worker.close()
             self.worker = None
@@ -921,12 +983,15 @@ class Streamer:
         log("stopped")
 
     def sync(self, scene, depsgraph):
-        if not self.running:
+        # A bake's temporary scene, object and material (baking.py) are not the user's edits.
+        if not self.running or baking.ACTIVE or baking.is_bake_datablock(scene.name):
             return
         dirty = set()
         materials = False
         for update in depsgraph.updates:
             datablock = update.id
+            if baking.is_bake_datablock(getattr(datablock, "name", "")):
+                continue
             if isinstance(datablock, bpy.types.Object) and update.is_updated_geometry:
                 dirty.add(datablock.original.name)
             elif isinstance(datablock, (bpy.types.Material, bpy.types.NodeTree)):
@@ -942,6 +1007,7 @@ class Streamer:
         self.scene_name = scene.name
         descriptions = material_descriptions(bpy.data.materials) if materials else None
         self.worker.submit(self.capture.capture(depsgraph, dirty, full, descriptions))
+        self.schedule_bakes()
         self.follow_selection()
 
     def note_repaint(self, name):
@@ -958,8 +1024,7 @@ class Streamer:
         if not self.running or not names:
             return None
         self.capture.invalidate_images(names)
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        self.worker.submit(self.capture.capture(depsgraph, (), False, material_descriptions(bpy.data.materials)))
+        self.capture_materials()
         return None
 
     def follow_selection(self):
@@ -979,6 +1044,7 @@ class Streamer:
             self.apply_targets(scene_targets(bpy.context.scene))
             depsgraph = bpy.context.evaluated_depsgraph_get()
             self.worker.submit(self.capture.capture(depsgraph, (), True, material_descriptions(bpy.data.materials)))
+            self.schedule_bakes()
             self.follow_selection()
 
     def on_status(self, severity, message):
@@ -1376,6 +1442,7 @@ def draw_object_material(layout, obj):
             row.label(text=f"{name}: linked, not streamed", icon="LINKED")
         else:
             column.prop(socket, "default_value", text=name)
+    column.prop(material, "qaros_bake_inputs")
 
 
 class QAROS_PT_object(QarosSidebar, bpy.types.Panel):
@@ -1572,6 +1639,25 @@ class QAROS_PT_object_properties(bpy.types.Panel):
         draw_object_settings(self.layout, context.object)
 
 
+class QAROS_PT_material_properties(bpy.types.Panel):
+    """Material properties > QAROS: how the stream draws the material."""
+
+    bl_label = "QAROS"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.material is not None
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(context.material, "qaros_bake_inputs")
+
+
 def remember_target_names():
     """Keeps the names of the chosen devices in the scene, so one that leaves is still listed by
     name. Written from a timer: a panel's draw may not change data."""
@@ -1620,6 +1706,7 @@ CLASSES = (
     QAROS_PT_headset,
     QAROS_PT_diagnostics,
     QAROS_PT_object_properties,
+    QAROS_PT_material_properties,
 )
 
 
@@ -1711,6 +1798,18 @@ def register_properties():
         default=True,
         update=lambda obj, _context: obj.update_tag(),
     )
+    # Material > QAROS, saved with the .blend: inputs neither a sampler nor a per-texel program can
+    # follow are baked with Cycles (baking.py). Changing it updates the material, so the handler runs.
+    bpy.types.Material.qaros_bake_inputs = bpy.props.BoolProperty(
+        name="Bake Unsupported Inputs",
+        description=(
+            "Bake inputs the stream cannot follow (procedural textures, coordinates other than UV maps, "
+            "geometry and attributes) into images with Cycles. Blender waits for each bake, which runs "
+            "again after the material's nodes change. Needs a UV map; a material on several objects is "
+            "baked only when its nodes do not depend on the object"
+        ),
+        default=False,
+    )
     # The stream's shading, for this Blender session (shading.py).
     bpy.types.WindowManager.qaros_shading = bpy.props.EnumProperty(
         name="Stream Shading",
@@ -1736,6 +1835,7 @@ def register_properties():
 
 def unregister_properties():
     del bpy.types.WindowManager.qaros_shading
+    del bpy.types.Material.qaros_bake_inputs
     del bpy.types.Object.qaros_stream
     del bpy.types.Scene.qaros_stream_targets
     del bpy.types.Scene.qaros_stream_to_all

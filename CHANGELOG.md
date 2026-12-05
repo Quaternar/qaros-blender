@@ -8,6 +8,18 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Added
+
+- **Color Ramp, Hue/Saturation, Gamma, Curves, Map Range, every Math, two images mixed** and node
+  groups of these now stream on image inputs: the nodes are worked out pixel by pixel into an image
+  of their own, where the input used to keep its constant value. Clamping Mix, Math and
+  Bright/Contrast chains are worked out the same way.
+- **Bake Unsupported Inputs** (Material Properties → QAROS, off by default): procedural textures,
+  coordinates other than UV maps, geometry and attributes are baked into an image with Cycles and
+  baked again a moment after the material changes. Blender waits for each bake; the new **Bake
+  size** preference (512, 1024, 2048) sets its resolution. Needs a UV map; a material on several
+  objects is baked only when its nodes read UVs alone.
+
 ## [0.12.0] - 2026-12-05
 
 ### Added

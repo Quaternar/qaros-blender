@@ -51,6 +51,11 @@ class FakeDevice:
 
 
 class FakeCapture:
+    def __init__(self):
+        from qaros_anari.baking import BakeQueue
+
+        self.bakes = BakeQueue()
+
     def capture(self, *args):
         return None
 

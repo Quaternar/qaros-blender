@@ -355,9 +355,11 @@ class NodeChainTests(unittest.TestCase):
             self.assertAlmostEqual(texture.apply(texel)[0], blender(np.array(texel[:3])), places=6, msg=str(texel))
 
     def assert_not_followed(self, description, socket_name, reason):
+        """The sampler cannot repeat the chain (`reason`): the input streams as a texture of its own,
+        the chain evaluated per texel (texel_graph; checked against Cycles in test_blender_texel_graph)."""
         key = {"Base Color": "base_color", "Roughness": "roughness"}[socket_name]
-        self.assertIsNone(description.texture(key))
-        self.assertIn(f"{socket_name} is linked; {reason}; using its constant value.", description.warnings)
+        self.assertEqual(description.texture(key).source[0], "derived", reason)
+        self.assertFalse(description.warnings)
 
     def test_mix_add_subtract_and_screen_with_a_constant(self):
         f, b = 0.4, np.array((0.2, 0.5, 0.9))
@@ -376,7 +378,7 @@ class NodeChainTests(unittest.TestCase):
                     else:
                         self.assert_colour(description, lambda c: formula(b, c))
 
-    def test_a_mix_that_clamps_is_followed_only_where_it_clips_nothing(self):
+    def test_a_mix_that_clamps_is_affine_only_where_it_clips_nothing(self):
         description = self.into(mix_node(self.material, "MIX", 0.5, (0.2, 0.4, 0.6), clamp=True), "Base Color")
         self.assert_colour(description, lambda c: 0.5 * c + 0.5 * np.array((0.2, 0.4, 0.6)))
         self.setUp()
@@ -405,7 +407,7 @@ class NodeChainTests(unittest.TestCase):
         self.assert_colour(self.bright_contrast(bright, contrast),
                            lambda c: np.maximum(0.0, (1 + contrast) * c + bright - contrast / 2))
 
-    def test_bright_contrast_that_clips_dark_colours_is_not_followed(self):
+    def test_bright_contrast_that_clips_dark_colours_is_derived(self):
         self.assert_not_followed(self.bright_contrast(0.0, 0.4), "Base Color",
                                  "a Brightness/Contrast that clips the image's values")
 
@@ -441,7 +443,7 @@ class NodeChainTests(unittest.TestCase):
         link(self.material, shifted, clamp.inputs["Value"])
         self.assert_value(self.into(clamp.outputs["Result"], "Roughness"), "roughness", lambda c: 0.5 * c[1] + 0.2)
 
-    def test_math_and_clamp_that_clip_are_not_followed(self):
+    def test_math_and_clamp_that_clip_are_derived(self):
         doubled = math_node(self.material, "MULTIPLY", [self.green_into_math(), 2.0], clamp=True)
         self.assert_not_followed(self.into(doubled, "Roughness"), "Roughness", "a Math that clips the image's values")
         self.setUp()
@@ -451,7 +453,7 @@ class NodeChainTests(unittest.TestCase):
         self.assert_not_followed(self.into(clamp.outputs["Result"], "Roughness"), "Roughness",
                                  "a Clamp that clips the image's values")
 
-    def test_math_that_is_not_affine_is_named(self):
+    def test_math_that_is_not_affine_is_derived(self):
         power = math_node(self.material, "POWER", [self.green_into_math(), 2.0])
         self.assert_not_followed(self.into(power, "Roughness"), "Roughness", "a Math Power")
 

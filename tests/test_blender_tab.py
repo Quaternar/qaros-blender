@@ -100,6 +100,7 @@ class TabTests(unittest.TestCase):
         context = SimpleNamespace(
             scene=bpy.context.scene, window_manager=bpy.context.window_manager,
             preferences=bpy.context.preferences, active_object=obj, object=obj,
+            material=getattr(obj, "active_material", None),
         )
         if hasattr(panel, "poll") and not panel.poll(context):
             return None

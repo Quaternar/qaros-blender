@@ -191,7 +191,9 @@ def material_description(material):
     warnings = []
     from .texture_graph import principled_textures  # needs mathutils: Blender only
 
-    textures, reported = principled_textures(node, warnings)
+    # Material > QAROS > Bake Unsupported Inputs: inputs nothing else can follow are baked (baking.py).
+    bake = material.name if getattr(material, "qaros_bake_inputs", False) else None
+    textures, reported = principled_textures(node, warnings, bake)
     textures = dict(textures)
 
     def sink(key):

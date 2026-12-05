@@ -14,7 +14,8 @@ Groups (all by default; a group whose requirement is missing is skipped and repo
 | blender | Blender                                 | panel replay, pointing in a scene, USD import,     |
 |         |                                         | add-on started by --addons alone, Streams to,      |
 |         |                                         | selection outline ids, QAROS tab panels,           |
-|         |                                         | ZIP installed                                      |
+|         |                                         | ZIP installed, material nodes evaluated per texel  |
+|         |                                         | and baked with Cycles                              |
 |         |                                         | from disk and started as the Blender tile does     |
 | device  | Blender and a qaros ANARI device folder | ctypes binding, scene sync, USD scene rendered     |
 
@@ -40,7 +41,7 @@ UNIT = ["test_blender_helper.py", "test_blender_hub_launch.py", "test_blender_an
 BLENDER = ["test_blender_panel_replay.py", "test_blender_pointing_scene.py", "test_blender_usd_import.py",
            "test_blender_addon_launch.py", "test_blender_splats.py",
            "test_blender_targets_scene.py", "test_blender_selection_outline.py", "test_blender_tab.py",
-           "test_blender_timer_operators.py", "test_blender_textures.py",
+           "test_blender_timer_operators.py", "test_blender_textures.py", "test_blender_texel_graph.py",
            "test_blender_block_compression.py"]
 # Plain Python driving Blender processes of its own (--blender).
 BLENDER_DRIVER = ["test_blender_addon_install.py"]

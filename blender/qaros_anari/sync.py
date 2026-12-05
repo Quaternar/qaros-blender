@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import anari, block_compression, textures
+from . import anari, baking, block_compression, textures
 from .materials import (
     COLOR_KEY_PREFIX,
     FALLBACK_MATERIAL,
@@ -25,7 +25,7 @@ from .materials import (
     material_export,
     material_key,
 )
-from .texture_graph import clip_in_transform
+from .texture_graph import SOCKETS, clip_in_transform
 from .shading import WIRE_KEY, WIRE_MATERIAL, Shading, shaded_description, wire_radius
 from .world import image_pixels, image_source, studio_environment, world_environment
 
@@ -545,12 +545,16 @@ class SceneCapture:
         self.texture_pixels = {}  # image source -> TexturePixels (None: no pixels), read once
         self.sent_textures = set()  # image sources whose pixels the worker has had
         self.max_texture_size = textures.MAX_TEXTURE_SIZE  # Texture size preference: longer side, texels
+        self.bakes = baking.BakeQueue()  # Cycles bakes asked for by materials (baking.py)
+        self.bake_size = baking.DEFAULT_BAKE_SIZE  # Bake size preference: square, texels
 
     def capture(self, depsgraph, dirty_objects, full, materials=None):
         """`dirty_objects`: names whose evaluated geometry may have changed. `materials`: plain
         descriptions already captured on the UI thread for changed materials."""
         snapshot = Snapshot(full)
         snapshot.materials.update(materials or {})
+        if dirty_objects:
+            self.invalidate_objects(set(dirty_objects))
         if full:
             self.meshes.clear()
             self.materials.clear()
@@ -610,16 +614,34 @@ class SceneCapture:
             if self.materials.get(key) != description
         }
         self.materials.update(descriptions)
+        self.drop_unused_derived()
         used_keys = {part[3] for parts in self.meshes.values() if parts for part in parts}
         self.diagnostics.update(self.materials, used_keys, self.material_support)
         return snapshot
 
     def invalidate_images(self, names):
-        """Images Blender changed (painted, reloaded): their pixels are read and sent again with the
-        next capture that carries the materials using them."""
-        for identity in [identity for identity in self.texture_pixels if identity[0][1] in names]:
+        """Images Blender changed (painted, reloaded): their pixels, and the derived textures and
+        bakes that read them, are made and sent again with the next capture that carries the
+        materials using them (a bake once it has run again)."""
+        for identity in [identity for identity in self.texture_pixels if baking.source_images(identity[0]) & names]:
+            if identity[0][0] == "baked":
+                self.bakes.request(identity)  # the old bake stays drawn until the new one is done
+                continue
             del self.texture_pixels[identity]
             self.sent_textures.discard(identity)
+
+    def drop_unused_derived(self):
+        """Forgets the texels of derived textures no material draws any more: every edit of their
+        nodes makes a new program, and each holds a whole image. (Bakes are replaced in store_bake.)"""
+        used = {texture.pixels_key for description in self.materials.values()
+                for _name, texture in getattr(description, "textures", ())}
+        for identity in [i for i in self.texture_pixels if i[0][0] == "derived" and i not in used]:
+            del self.texture_pixels[identity]
+            self.sent_textures.discard(identity)
+
+    def invalidate_objects(self, names):
+        """Objects whose geometry changed: bakes made on them that depend on the object run again."""
+        self.bakes.objects_changed(names)
 
     def set_max_texture_size(self, size):
         """A changed Texture size preference: every image is read and sent again at it with the next
@@ -629,12 +651,65 @@ class SceneCapture:
         self.max_texture_size = size
         self.texture_pixels.clear()
         self.sent_textures.clear()
+        self.bakes.forget()
         return True
+
+    def set_bake_size(self, size):
+        """A changed Bake size preference: every bake runs again at it. False when unchanged."""
+        if size == self.bake_size:
+            return False
+        self.bake_size = size
+        for identity in [identity for identity in self.texture_pixels if identity[0][0] == "baked"]:
+            del self.texture_pixels[identity]
+            self.sent_textures.discard(identity)
+        self.bakes.forget()
+        return True
+
+    def store_bake(self, identity, pixels, object_name, reason):
+        """A finished bake (baking.bake_input): its texels, sent with the next capture that carries
+        its material, or why it failed (shown in Diagnostics). True when it changes what is drawn."""
+        if pixels is None:
+            if reason == "superseded":
+                return False
+            self.bakes.failed[identity] = reason
+            return True
+        source = identity[0]
+        self.texture_pixels[identity] = textures.from_linear(pixels, identity[1], self.max_texture_size, identity[2])
+        self.sent_textures.discard(identity)
+        self.bakes.objects[identity] = object_name
+        self.bakes.failed.pop(identity, None)
+        for other in [i for i in self.texture_pixels if i[0][0] == "baked" and i[0][1:3] == source[1:3] and i != identity]:
+            del self.texture_pixels[other]  # an older graph's bake of the same input
+        return True
+
+    def read_pixels(self, texture, warnings):
+        """The TexturePixels of `texture`, read or evaluated now; None while a bake is pending or
+        when there are none (`warnings` then says why)."""
+        source = texture.source
+        if source[0] == "derived":
+            pixels, missing = textures.derived_pixels(texture, bpy_images(), self.max_texture_size)
+            if pixels is None:
+                warnings.append(f"Image '{missing}' has no pixels; using the constant value.")
+            return pixels
+        if source[0] == "baked":
+            reason = self.bakes.request(texture.pixels_key)
+            label = SOCKETS.get(source[2], source[2])
+            if reason is not None:
+                warnings.append(f"{label} could not be baked: {reason}; using its constant value.")
+            else:
+                warnings.append(f"{label} is being baked with Cycles; using its constant value until it is done.")
+            return None
+        image = bpy_images().get(source[1])
+        pixels = textures.texture_pixels(image, self.max_texture_size, texture.encoding, texture.clip) if image else None
+        if pixels is None:
+            warnings.append(f"Image '{source[1]}' has no pixels; using the constant value.")
+        return pixels
 
     def capture_textures(self, snapshot):
         """Reads the pixels of every image the snapshot's materials draw, once per image, encoding
         and Clip padding, and puts those the worker has not had into the snapshot (keyed
-        TextureReference.pixels_key). Each textured input's constant becomes what the image gives on
+        TextureReference.pixels_key). Derived textures are evaluated here too; a baked one waits for
+        its bake (Streamer.run_bakes). Each textured input's constant becomes what the image gives on
         average, the fallback of a backend without samplers; an image without pixels (a missing
         file) leaves the input untextured, with a warning."""
         for key, description in list(snapshot.materials.items()):
@@ -642,18 +717,19 @@ class SceneCapture:
             for name, texture in getattr(description, "textures", ()):
                 identity = texture.pixels_key
                 if identity not in self.texture_pixels:
-                    image = bpy_images().get(texture.source[1])
-                    self.texture_pixels[identity] = (
-                        textures.texture_pixels(image, self.max_texture_size, texture.encoding, texture.clip)
-                        if image is not None else None
-                    )
+                    pixels = self.read_pixels(texture, warnings)
+                    if pixels is None:
+                        if texture.source[0] != "baked":
+                            self.texture_pixels[identity] = None
+                        continue
+                    self.texture_pixels[identity] = pixels
                 pixels = self.texture_pixels[identity]
                 if pixels is None:
-                    warnings.append(f"Image '{texture.source[1]}' has no pixels; using the constant value.")
+                    warnings.append(f"{baking.source_label(texture.source)} has no pixels; using the constant value.")
                     continue
                 kept.append((name, texture))
-                if pixels.clipped:
-                    warnings.append(f"Image '{texture.source[1]}' holds values above 1; they are drawn at 1.")
+                if pixels.clipped and not pixels.float_texels and pixels.encoding != "hdr":
+                    warnings.append(f"{baking.source_label(texture.source)} holds values above 1; they are drawn at 1.")
                 average = texture.apply(pixels.mean)
                 if name == "base_color":
                     changes["base_color"] = tuple(max(0.0, v) for v in average[:3])
@@ -1092,6 +1168,36 @@ class SceneMirror:
         for key, description in descriptions.items():
             if key in self.materials:
                 self.update_material(key, description)
+        if descriptions:
+            self.release_unused_derived()
+
+    def resolved_textures(self, snapshot):
+        """The snapshot's texels, derived ones evaluated here on the worker (textures.DerivedPixels);
+        those no material will draw any more (an edit replaced them while the worker was busy, and
+        the snapshots were merged) are skipped instead."""
+        descriptions = {**self.material_descriptions, **snapshot.materials}
+        used = {texture.pixels_key for description in descriptions.values()
+                for _name, texture in getattr(description, "textures", ())}
+        resolved = {}
+        for identity, pixels in snapshot.textures.items():
+            if isinstance(pixels, textures.DerivedPixels):
+                if identity not in used:
+                    continue
+                pixels = pixels.resolve()
+            resolved[identity] = pixels
+        return resolved
+
+    def release_unused_derived(self):
+        """Releases the samplers and arrays of derived and baked textures no material draws any more:
+        each edit of their nodes makes a new one (an image keeps its array: it is read only once)."""
+        used = {texture.pixels_key for description in self.material_descriptions.values()
+                for _name, texture in getattr(description, "textures", ())}
+        for texture in [t for t in self.samplers if t.source[0] != "image" and t.pixels_key not in used]:
+            self.device.release(self.samplers.pop(texture))
+        for identity in [i for i in self.images if i[0][0] != "image" and i not in used]:
+            self.device.release(self.images.pop(identity))
+            self.image_sizes.pop(identity, None)
+            self.image_formats.pop(identity, None)
 
     # Geometry ----------------------------------------------------------------------------------
 
@@ -1293,7 +1399,7 @@ class SceneMirror:
             self.bounds.clear()
         if snapshot.wire_radius:
             self.wire_radius = snapshot.wire_radius
-        self.add_images(snapshot.textures)
+        self.add_images(self.resolved_textures(snapshot))
         self.update_materials(snapshot.materials)
         now = time.monotonic()
         for name, parts in snapshot.meshes.items():
