@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-05
+
 ### Fixed
 
 - Ticking **Bake Unsupported Inputs** now takes effect at once. Before, Blender did not report the
