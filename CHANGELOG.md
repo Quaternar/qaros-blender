@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-05
+
 ### Fixed
 
 - Nodes on images that mix images of different sizes no longer take about three times as long as
