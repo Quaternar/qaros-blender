@@ -34,6 +34,10 @@ Z_UP_TO_Y_UP = np.array(
     [[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], dtype=np.float32
 )
 GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
+# Longer side (texels) of an image while it is painted (SceneCapture.paint): a sixteenth of a 4096
+# image's texels, so a repaint costs the stream no visible hitch and arrives quickly; the full image
+# follows once painting pauses.
+PAINT_PREVIEW_SIZE = 1024
 
 
 def bpy_images():
@@ -506,8 +510,9 @@ class Snapshot:
     """What one sync changes, in plain data: `meshes` object name -> parts (None: no faces) for
     every object rebuilt, `instances` (object name, column-major transform), `lights` and
     `environment` (world.Environment or None) for the whole scene, `materials` material key ->
-    plain material description for new or changed materials, `textures` image source ->
-    textures.TexturePixels for images not sent before. `full` rebuilds every object."""
+    plain material description for new or changed materials, `textures` image source -> the texels
+    of images not sent before (textures.TexturePixels, or ImagePixels / DerivedPixels the worker
+    decodes). `full` rebuilds every object."""
 
     def __init__(self, full):
         self.full = full
@@ -631,6 +636,7 @@ class SceneCapture:
         self.texture_pixels = {}  # image source -> TexturePixels (None: no pixels), read once
         self.sent_textures = set()  # image sources whose pixels the worker has had
         self.max_texture_size = textures.MAX_TEXTURE_SIZE  # Texture size preference: longer side, texels
+        self.painting = set()  # names of the images being painted, sent at PAINT_PREVIEW_SIZE (paint)
         self.bakes = baking.BakeQueue()  # Cycles bakes asked for by materials (baking.py)
         self.bake_size = baking.DEFAULT_BAKE_SIZE  # Bake size preference: square, texels
         self.bump_scales = {}  # bumped material key -> the UV scales its bumps were last drawn at
@@ -752,6 +758,27 @@ class SceneCapture:
             del self.texture_pixels[identity]
             self.sent_textures.discard(identity)
 
+    def paint(self, names):
+        """Images being painted: sent again (invalidate_images) at most PAINT_PREVIEW_SIZE a side
+        until finish_painting, so each repaint of a large image does not upload, mip and compress
+        all of it while the brush moves."""
+        self.painting |= set(names)
+        self.invalidate_images(set(names))
+
+    def finish_painting(self):
+        """Painting paused: the painted images are sent again at full size with the next capture
+        that carries their materials. Their names, empty when none was painted."""
+        names, self.painting = self.painting, set()
+        if names:
+            self.invalidate_images(names)
+        return names
+
+    def image_size(self, name):
+        """The longer side image `name` is sent at, in texels."""
+        if name in self.painting:
+            return min(PAINT_PREVIEW_SIZE, self.max_texture_size)
+        return self.max_texture_size
+
     def drop_unused_derived(self):
         """Forgets the texels of derived textures no material draws any more: every edit of their
         nodes makes a new program, and each holds a whole image. (Bakes are replaced in store_bake.)"""
@@ -805,8 +832,9 @@ class SceneCapture:
         return True
 
     def read_pixels(self, texture, warnings):
-        """The TexturePixels of `texture`, read or evaluated now; None while a bake is pending or
-        when there are none (`warnings` then says why)."""
+        """The texels of `texture`: copied now and decoded on the worker (an image, a derived texture),
+        or a finished bake's TexturePixels; None while a bake is pending or when there are none
+        (`warnings` then says why)."""
         source = texture.source
         if source[0] == "derived":
             pixels, missing = textures.derived_pixels(texture, bpy_images(), self.max_texture_size)
@@ -822,7 +850,9 @@ class SceneCapture:
                 warnings.append(f"{label} is being baked with Cycles; using its constant value until it is done.")
             return None
         image = bpy_images().get(source[1])
-        pixels = textures.texture_pixels(image, self.max_texture_size, texture.encoding, texture.clip) if image else None
+        # Only the copy happens here: the worker decodes (textures.ImagePixels.resolve).
+        size = self.image_size(source[1])
+        pixels = textures.image_pixels(image, size, texture.encoding, texture.clip) if image else None
         if pixels is None:
             warnings.append(f"Image '{source[1]}' has no pixels; using the constant value.")
         return pixels
@@ -1294,17 +1324,18 @@ class SceneMirror:
             self.release_unused_derived()
 
     def resolved_textures(self, snapshot):
-        """The snapshot's texels, derived ones evaluated here on the worker (textures.DerivedPixels);
-        those no material will draw any more (an edit replaced them while the worker was busy, and
-        the snapshots were merged) are skipped instead."""
+        """The snapshot's texels, decoded here on the worker (textures.ImagePixels) and derived ones
+        evaluated here (textures.DerivedPixels); derived ones no material will draw any more (an
+        edit replaced them while the worker was busy, and the snapshots were merged) are skipped
+        instead."""
         descriptions = {**self.material_descriptions, **snapshot.materials}
         used = {texture.pixels_key for description in descriptions.values()
                 for _name, texture in getattr(description, "textures", ())}
         resolved = {}
         for identity, pixels in snapshot.textures.items():
-            if isinstance(pixels, textures.DerivedPixels):
-                if identity not in used:
-                    continue
+            if isinstance(pixels, textures.DerivedPixels) and identity not in used:
+                continue
+            if isinstance(pixels, (textures.DerivedPixels, textures.ImagePixels)):
                 pixels = pixels.resolve()
             resolved[identity] = pixels
         return resolved

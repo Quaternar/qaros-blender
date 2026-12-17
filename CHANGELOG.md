@@ -8,6 +8,20 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Changed
+
+- **Painting** an image no longer makes the stream stutter, and Blender stays responsive while you
+  paint. While the brush moves, the stream shows the painted image at up to 1024 pixels a side; about
+  a second after the last stroke it shows it at full size again. On a 4096 × 4096 image the stream
+  used to drop about two frames per update (or, with **Compress textures**, show each stroke almost a
+  second late), and Blender spent about half a second reading the image each time.
+- Reading images no longer holds up Blender: Blender copies an image's pixels out and the add-on
+  decodes them in the background. A scene with 50 images of 2048 × 2048 starts streaming after
+  1.4 s of Blender time instead of 6.5 s.
+- Where a renderer cannot draw an image, the colour it shows instead is now the image's average in
+  linear light. Before, a large image was first averaged down in display values, which came out
+  darker for detailed images.
+
 ## [0.15.0] - 2026-12-05
 
 ### Added

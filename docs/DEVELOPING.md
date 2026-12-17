@@ -114,6 +114,14 @@ sequenceDiagram
     textured input's constant to the image's average through its transforms (the no-sampler
     fallback). `invalidate_images` drops repainted images; `Streamer.note_repaint` flushes them at
     most every `REPAINT_SECONDS`.
+  - The UI thread only copies an image out (`textures.image_pixels`: `foreach_get`, an 8-bit image
+    packed back to its bytes) and takes its mean from a 256-a-side sample; the sync worker decodes
+    and encodes it (`ImagePixels.resolve`, from `SceneMirror.resolved_textures`), as it evaluates
+    derived textures (`DerivedPixels`).
+  - Repainted images are sent at most `PAINT_PREVIEW_SIZE` a side while repaints keep coming
+    (`SceneCapture.paint`), and in full once none has come for `PAINT_SETTLE_SECONDS`
+    (`Streamer.finish_painting`): a full 4096² repaint stalls the stream for about two frames, or
+    spends most of a second in BC7 encoding with **Compress textures**.
   - Parts: `(positions, normals, indices, key[, uvs[, tangents]])`; `part_uvs`, `part_tangents`,
     `part_tangents_from` (per welded vertex, n-gons too).
   - `SceneMirror`: one array per `(source, encoding)`, one `image2D` sampler per `TextureReference`;

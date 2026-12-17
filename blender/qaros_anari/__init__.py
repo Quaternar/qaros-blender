@@ -472,6 +472,9 @@ class Switch:
 
 # A painted image is sent again at most this often (seconds): each send reads all its pixels.
 REPAINT_SECONDS = 0.3
+# Painted images are sent small while repaints keep coming (SceneCapture.paint), and in full once
+# none has come for this long (seconds).
+PAINT_SETTLE_SECONDS = 1.0
 
 
 class Streamer:
@@ -502,6 +505,8 @@ class Streamer:
         self.repainted_images = set()  # images changed since the last flush_repaints
         # One bound method: bpy.app.timers tells a registered timer by the callable's identity.
         self.flush_repaints_timer = self.flush_repaints
+        self.finish_painting_timer = self.finish_painting
+        self.last_repaint = 0.0  # time.monotonic() of the last flush_repaints that sent images
         self.run_bakes_timer = self.run_bakes
         self.error = None
         self.switching = None  # the Switch waiting for the new back end; the old one keeps streaming
@@ -959,6 +964,8 @@ class Streamer:
     def release(self):
         if bpy.app.timers.is_registered(self.run_bakes_timer):
             bpy.app.timers.unregister(self.run_bakes_timer)
+        if bpy.app.timers.is_registered(self.finish_painting_timer):
+            bpy.app.timers.unregister(self.finish_painting_timer)
         if self.worker is not None:
             self.worker.close()
             self.worker = None
@@ -1023,8 +1030,24 @@ class Streamer:
         names, self.repainted_images = self.repainted_images, set()
         if not self.running or not names:
             return None
-        self.capture.invalidate_images(names)
+        # Sent small while the brush moves (SceneCapture.paint), in full once it rests.
+        self.capture.paint(names)
+        self.last_repaint = time.monotonic()
         self.capture_materials()
+        if not bpy.app.timers.is_registered(self.finish_painting_timer):
+            bpy.app.timers.register(self.finish_painting_timer, first_interval=PAINT_SETTLE_SECONDS)
+        return None
+
+    def finish_painting(self):
+        """Once no image has been repainted for PAINT_SETTLE_SECONDS, the painted images are sent
+        again in full."""
+        if not self.running or self.capture is None:
+            return None
+        waited = time.monotonic() - self.last_repaint
+        if self.repainted_images or waited < PAINT_SETTLE_SECONDS:
+            return max(REPAINT_SECONDS, PAINT_SETTLE_SECONDS - waited)
+        if self.capture.finish_painting():
+            self.capture_materials()
         return None
 
     def follow_selection(self):

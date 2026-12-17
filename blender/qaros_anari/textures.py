@@ -122,7 +122,15 @@ def float_pixels(pixels, max_size, border=False):
 
 
 def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb", border=False):
-    """The image's texels as TexturePixels, or None when it has none (a missing file).
+    """The image's texels as TexturePixels, or None when it has none (a missing file): image_pixels
+    and its decoding at once, on the calling thread."""
+    pixels = image_pixels(image, max_size, encoding, border)
+    return None if pixels is None else pixels.resolve()
+
+
+def image_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb", border=False):
+    """The image's ImagePixels, or None when it has none (a missing file): its pixels copied out now,
+    the UI thread's part of reading it, decoded on the sync worker (ImagePixels.resolve).
     `encoding` `srgb` sends display values for colour inputs (ANARI UFIXED8_RGBA_SRGB); `linear`
     sends the values Blender shades with, for data inputs (UFIXED8_VEC4: roughness, normals); `hdr`
     (emission from a float image) sends linear floats when the image holds values above 1, else as
@@ -134,29 +142,165 @@ def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb", border=Fal
         return None
     values = np.empty(columns * rows * channels, dtype=np.float32)
     image.pixels.foreach_get(values)
-    pixels = rgba(np.nan_to_num(values.reshape(rows, columns, channels), nan=0.0, posinf=HDR_LIMIT, neginf=0.0), channels)
-    # An 8-bit image cannot exceed 1; a float one (EXR, HDR) can, and 8-bit texels cannot carry it.
-    # Above half an 8-bit step only: Blender's sRGB-to-linear on a 16-bit PNG turns 1 into 1.0000001.
-    clipped = bool(image.is_float) and bool((pixels[:, :, :3] > 1.0 + 0.5 / 255.0).any())
-    if encoding == "hdr":
-        if clipped:
-            return float_pixels(pixels, min(max_size, MAX_HDR_TEXTURE_SIZE), border)
-        encoding = "srgb"  # nothing above 1: 8-bit texels carry it, at a quarter of the memory
+    values = values.reshape(rows, columns, channels)
+    if image.is_float:
+        return ImagePixels(values, True, False, encoding, max_size, border)
     # 8-bit sRGB images hold display values; float images (.exr) and non-colour data hold the
     # linear values Blender shades with.
-    display = not image.is_float and image.colorspace_settings.name == "sRGB"
-    if encoding == "srgb" and not display:
-        pixels = np.concatenate([linear_to_srgb(pixels[:, :, :3]), pixels[:, :, 3:]], axis=2)
-    elif encoding == "linear" and display:
-        pixels = np.concatenate([srgb_to_linear(np.clip(pixels[:, :, :3], 0.0, 1.0)), pixels[:, :, 3:]], axis=2)
-    pixels = box_downsample(np.clip(pixels, 0.0, 1.0), max_size)
-    step = max(1, max(pixels.shape[:2]) // 256)
-    sample = pixels[::step, ::step].astype(np.float64)
-    rgb = srgb_to_linear(sample[:, :, :3]) if encoding == "srgb" else sample[:, :, :3]
-    mean = tuple(float(c) for c in rgb.mean(axis=(0, 1))) + (float(sample[:, :, 3].mean()),)
-    pixels = bordered(pixels, border)
-    data = np.ascontiguousarray(np.round(pixels * 255.0).astype(np.uint8))
-    return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, encoding, clipped)
+    display = image.colorspace_settings.name == "sRGB"
+    return ImagePixels(as_bytes(values), False, display, encoding, max_size, border)
+
+
+def as_bytes(values):
+    """The pixels of an 8-bit image, which Blender hands out as floats (byte / 255), as those bytes
+    again: lossless, and a quarter of the memory while they wait for the worker. Overwrites
+    `values`; runs in row bands on threads (numpy releases the GIL)."""
+    out = np.empty(values.shape, dtype=np.uint8)
+
+    def pack_band(start, stop):
+        band = values[start:stop]
+        np.multiply(band, 255.0, out=band)
+        np.add(band, 0.5, out=band)
+        out[start:stop] = band  # truncates: round half up of whole bytes
+
+    in_bands(values.shape[0], pack_band, evaluation_threads())
+    return out
+
+
+def rgba_bytes(values):
+    """(rows, columns, channels) bytes as (rows, columns, 4), as `rgba` spreads floats."""
+    channels = values.shape[2]
+    if channels >= 4:
+        return values[:, :, :4]
+    opaque = np.full(values.shape[:2] + (1,), 255, dtype=np.uint8)
+    if channels == 3:
+        return np.concatenate([values, opaque], axis=2)
+    alpha = values[:, :, 1:2] if channels == 2 else opaque
+    return np.concatenate([np.repeat(values[:, :, :1], 3, axis=2), alpha], axis=2)
+
+
+def box_downsample_bytes(pixels, max_size):
+    """box_downsample for bytes, rounded to whole bytes: integer sums, no float copy of the image.
+    The sums add one strided view per texel of a block, in row bands on threads: summing over
+    the block axes of a reshaped view is twenty times slower."""
+    rows, columns = pixels.shape[:2]
+    factor = math.ceil(max(rows, columns) / max_size)
+    if factor <= 1:
+        return pixels
+    rows, columns = rows // factor, columns // factor
+    count = factor * factor
+    total = np.uint16 if count * 255 <= np.iinfo(np.uint16).max else np.uint32
+    out = np.empty((rows, columns, pixels.shape[2]), dtype=np.uint8)
+
+    def downsample_band(start, stop):
+        source = pixels[start * factor:stop * factor, :columns * factor]
+        sums = np.zeros((stop - start, columns, pixels.shape[2]), dtype=total)
+        for row in range(factor):
+            for column in range(factor):
+                sums += source[row::factor, column::factor]
+        out[start:stop] = (sums.astype(np.uint32) * 2 + count) // (2 * count)
+
+    in_bands(rows, downsample_band, evaluation_threads())
+    return out
+
+
+def colour_channels(values):
+    """The channels of (rows, columns, channels) pixels that `rgba` spreads over RGB."""
+    return values[:, :, :3] if values.shape[2] >= 3 else values[:, :, :1]
+
+
+# An image's mean (its input's constant on a backend without samplers) is taken from about this many
+# texels a side.
+MEAN_SAMPLE_SIZE = 256
+def sample_indices(size):
+    """At most MEAN_SAMPLE_SIZE indices spread evenly over `size`, each the centre of its share."""
+    count = min(size, MEAN_SAMPLE_SIZE)
+    return ((np.arange(count) + 0.5) * size / count).astype(np.int64)
+
+
+# A float colour above this is clipped by 8-bit texels: above half an 8-bit step only, as Blender's
+# sRGB-to-linear on a 16-bit PNG turns 1 into 1.0000001.
+CLIP_LIMIT = 1.0 + 0.5 / 255.0
+
+
+class ImagePixels:
+    """An image texture's texels on their way from Blender's UI thread to the sync worker: copied out
+    of the image on the UI thread (`image_pixels`), decoded and encoded on the worker (`resolve`,
+    before the mirror makes an array of them), which takes most of a second for a 4096 x 4096 image.
+    `mean`, `clipped`, `encoding` and `float_texels` are known at once: the capture puts them in the
+    material."""
+
+    def __init__(self, values, is_float, display, encoding, max_size, border):
+        # (rows, columns, channels), row 0 at the bottom: float32 for a float image, else its bytes.
+        # Dropped once resolved.
+        self.values = values
+        self.is_float = is_float
+        self.display = display
+        self.max_size = max_size
+        self.border = border
+        # An 8-bit image cannot exceed 1; a float one (EXR, HDR) can, and 8-bit texels cannot carry it.
+        self.clipped = is_float and bool((colour_channels(values) > CLIP_LIMIT).any())
+        self.float_texels = encoding == "hdr" and self.clipped
+        if self.float_texels:
+            self.encoding = "linear"
+        elif encoding == "hdr":
+            self.encoding = "srgb"  # nothing above 1: 8-bit texels carry it, at a quarter of the memory
+        else:
+            self.encoding = encoding
+        rows, columns = (sample_indices(size) for size in values.shape[:2])
+        self.mean = self.sample_mean(self.decoded(values[rows][:, columns]))
+        self.resolved = None
+
+    def decoded(self, values):
+        """Some of the image's `values` as float RGBA in the values sent: display values for `srgb`,
+        linear otherwise; in [0, 1], but for float texels' colours (up to HDR_LIMIT)."""
+        if self.is_float:
+            pixels = rgba(np.nan_to_num(values, nan=0.0, posinf=HDR_LIMIT, neginf=0.0), values.shape[2])
+        else:
+            pixels = rgba(values.astype(np.float32) * np.float32(1.0 / 255.0), values.shape[2])
+        if self.float_texels:
+            return np.concatenate([np.clip(pixels[:, :, :3], 0.0, HDR_LIMIT), np.clip(pixels[:, :, 3:], 0.0, 1.0)], axis=2)
+        if self.encoding == "srgb" and not self.display:
+            pixels = np.concatenate([linear_to_srgb(pixels[:, :, :3]), pixels[:, :, 3:]], axis=2)
+        elif self.encoding == "linear" and self.display:
+            pixels = np.concatenate([srgb_to_linear(np.clip(pixels[:, :, :3], 0.0, 1.0)), pixels[:, :, 3:]], axis=2)
+        return np.clip(pixels, 0.0, 1.0)
+
+    def sample_mean(self, sample):
+        """The linear RGBA mean of `sample` (decoded): of the texels in linear light, as a backend
+        filters them, not of a copy averaged down in display values."""
+        sample = sample.astype(np.float64)
+        if self.float_texels:
+            return tuple(float(c) for c in sample.mean(axis=(0, 1)))
+        rgb = srgb_to_linear(sample[:, :, :3]) if self.encoding == "srgb" else sample[:, :, :3]
+        return tuple(float(c) for c in rgb.mean(axis=(0, 1))) + (float(sample[:, :, 3].mean()),)
+
+    def resolve(self):
+        """The TexturePixels, decoded once (any thread)."""
+        if self.resolved is None:
+            self.resolved = self.encoded()
+            self.values = None
+        return self.resolved
+
+    def encoded(self):
+        values = self.values
+        if self.float_texels:
+            pixels = bordered(box_downsample(self.decoded(values), min(self.max_size, MAX_HDR_TEXTURE_SIZE)), self.border)
+            data = np.ascontiguousarray(pixels, dtype=np.float32)
+            return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), self.mean, "linear", float_texels=True)
+        if not self.is_float and self.display == (self.encoding == "srgb"):
+            # The bytes are already the values sent: no decoding at all.
+            pixels = box_downsample_bytes(rgba_bytes(values), self.max_size)
+        else:
+            decoded = np.empty(values.shape[:2] + (4,), dtype=np.float32)
+
+            def decode_band(start, stop):
+                decoded[start:stop] = self.decoded(values[start:stop])
+
+            in_bands(values.shape[0], decode_band, evaluation_threads())
+            pixels = np.round(box_downsample(decoded, self.max_size) * 255.0).astype(np.uint8)
+        pixels = np.ascontiguousarray(bordered(pixels, self.border))
+        return TexturePixels(pixels.shape[1], pixels.shape[0], pixels.tobytes(), self.mean, self.encoding, self.clipped)
 
 
 @dataclass(frozen=True, eq=False)

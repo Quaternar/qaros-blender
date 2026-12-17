@@ -505,6 +505,80 @@ class PixelTests(unittest.TestCase):
         raw = np.frombuffer(textures.texture_pixels(data_image, encoding="linear").data, dtype=np.uint8).reshape(2, 4, 4)
         self.assertAlmostEqual(int(raw[0, 0, 0]), 128, delta=1)  # non-colour data is sent as it is
 
+    def test_an_8_bit_image_waits_for_the_worker_as_bytes(self):
+        img = image("Halves", (8, 4), ((0.5, 0.25, 1.0, 1.0), BLUE))
+        pixels = textures.image_pixels(img)
+        self.assertEqual(pixels.values.dtype, np.uint8)
+        np.testing.assert_array_equal(pixels.values[0, 0], (128, 64, 255, 255))
+        resolved = pixels.resolve()
+        self.assertIsNone(pixels.values, "the copy is dropped once decoded")
+        self.assertIs(pixels.resolve(), resolved, "decoded once")
+
+    def test_decoding_on_the_worker_gives_what_one_pass_on_the_ui_thread_gave(self):
+        rng = np.random.default_rng(7)
+        cases = [  # (colour space, float buffer, encoding, max size, border)
+            ("sRGB", False, "srgb", 64, False), ("sRGB", False, "linear", 64, False),
+            ("sRGB", False, "hdr", 64, True), ("Non-Color", False, "srgb", 64, False),
+            ("Non-Color", False, "linear", 16, True), ("sRGB", False, "srgb", 16, False),
+            ("Linear Rec.709", True, "srgb", 64, False), ("Linear Rec.709", True, "linear", 16, False),
+            ("Linear Rec.709", True, "hdr", 64, True), ("Linear Rec.709", True, "hdr", 16, False),
+        ]
+        for colour_space, float_buffer, encoding, max_size, border in cases:
+            with self.subTest(colour_space=colour_space, float_buffer=float_buffer, encoding=encoding,
+                              max_size=max_size, border=border):
+                img = bpy.data.images.new("Random", 40, 24, alpha=True, float_buffer=float_buffer)
+                img.colorspace_settings.name = colour_space  # before the pixels: a change resets them
+                values = rng.random((24, 40, 4), dtype=np.float32)
+                if float_buffer:
+                    values[..., :3] *= 3.0
+                    values[0, 0, 0], values[0, 1, 1] = np.nan, np.inf
+                img.pixels.foreach_set(values.ravel())
+                expected = one_pass_pixels(img, max_size, encoding, border)
+                pixels = textures.image_pixels(img, max_size, encoding, border)
+                self.assertEqual((pixels.encoding, pixels.clipped, pixels.float_texels),
+                                 (expected.encoding, expected.clipped or expected.float_texels, expected.float_texels))
+                # The mean is the texels' own in linear light, as the one pass gave it at full size
+                # (from an averaged-down copy it averaged display values first).
+                full_size = one_pass_pixels(img, textures.MAX_TEXTURE_SIZE, encoding, border)
+                np.testing.assert_allclose(pixels.mean, full_size.mean, rtol=1e-4, atol=1e-5)
+                got = pixels.resolve()
+                self.assertEqual((got.width, got.height, got.encoding, got.float_texels),
+                                 (expected.width, expected.height, expected.encoding, expected.float_texels))
+                kind = np.float32 if expected.float_texels else np.uint8
+                a = np.frombuffer(got.data, dtype=kind).astype(np.float64)
+                b = np.frombuffer(expected.data, dtype=kind).astype(np.float64)
+                np.testing.assert_allclose(a, b, atol=1e-5 if expected.float_texels else 1.0)
+                bpy.data.images.remove(img)
+
+
+def one_pass_pixels(image, max_size, encoding, border):
+    """textures.texture_pixels as it was before the worker decoded images (one pass, floats): the
+    reference ImagePixels must match."""
+    columns, rows = image.size
+    channels = image.channels
+    values = np.empty(columns * rows * channels, dtype=np.float32)
+    image.pixels.foreach_get(values)
+    pixels = textures.rgba(np.nan_to_num(values.reshape(rows, columns, channels), nan=0.0,
+                                         posinf=textures.HDR_LIMIT, neginf=0.0), channels)
+    clipped = bool(image.is_float) and bool((pixels[:, :, :3] > 1.0 + 0.5 / 255.0).any())
+    if encoding == "hdr":
+        if clipped:
+            return textures.float_pixels(pixels, min(max_size, textures.MAX_HDR_TEXTURE_SIZE), border)
+        encoding = "srgb"
+    display = not image.is_float and image.colorspace_settings.name == "sRGB"
+    if encoding == "srgb" and not display:
+        pixels = np.concatenate([textures.linear_to_srgb(pixels[:, :, :3]), pixels[:, :, 3:]], axis=2)
+    elif encoding == "linear" and display:
+        pixels = np.concatenate([textures.srgb_to_linear(np.clip(pixels[:, :, :3], 0.0, 1.0)), pixels[:, :, 3:]], axis=2)
+    pixels = textures.box_downsample(np.clip(pixels, 0.0, 1.0), max_size)
+    step = max(1, max(pixels.shape[:2]) // 256)
+    sample = pixels[::step, ::step].astype(np.float64)
+    rgb = textures.srgb_to_linear(sample[:, :, :3]) if encoding == "srgb" else sample[:, :, :3]
+    mean = tuple(float(c) for c in rgb.mean(axis=(0, 1))) + (float(sample[:, :, 3].mean()),)
+    pixels = textures.bordered(pixels, border)
+    data = np.ascontiguousarray(np.round(pixels * 255.0).astype(np.uint8))
+    return textures.TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, encoding, clipped)
+
 
 class MeshTests(unittest.TestCase):
     def setUp(self):
@@ -579,7 +653,7 @@ class CaptureTests(unittest.TestCase):
         )
         (pixels,) = again.textures.values()
         np.testing.assert_allclose(again.materials["Tex"].base_color, (0.0, 0.0, 1.0), atol=1e-3)
-        self.assertEqual(np.frombuffer(pixels.data, dtype=np.uint8)[2], 255)
+        self.assertEqual(np.frombuffer(pixels.resolve().data, dtype=np.uint8)[2], 255)
 
 
 GLTF = Path(__file__).resolve().parent / "gltf" / "orm_normal.glb"
@@ -763,6 +837,8 @@ class HdrEmissionTests(unittest.TestCase):
         self.assertFalse(description.warnings, description.warnings)
         (pixels,) = snapshot.textures.values()
         self.assertTrue(pixels.float_texels)
+        self.assertAlmostEqual(pixels.mean[0], 2.0, places=5)  # known before the worker decodes
+        pixels = pixels.resolve()
         self.assertEqual((pixels.anari_type, pixels.item_bytes), (anari.FLOAT32_VEC4, 16))
         texels = np.frombuffer(pixels.data, dtype=np.float32).reshape(pixels.height, pixels.width, 4)
         np.testing.assert_allclose(texels[0, 0], (4.0, 0.5, 0.0, 1.0))
@@ -921,16 +997,17 @@ class TextureSizeTests(unittest.TestCase):
         capture = sync.SceneCapture()
         capture.max_texture_size = 1024
         (pixels,) = self.capture(capture).textures.values()
+        pixels = pixels.resolve()
         self.assertEqual((pixels.width, pixels.height), (1024, 8))
 
     def test_a_changed_texture_size_sends_every_image_again(self):
         capture = sync.SceneCapture()
         (full,) = self.capture(capture).textures.values()
-        self.assertEqual(full.width, 2048)
+        self.assertEqual(full.resolve().width, 2048)
         self.assertFalse(self.capture(capture).textures, "an unchanged image is sent again")
         self.assertTrue(capture.set_max_texture_size(1024))
         (smaller,) = self.capture(capture).textures.values()
-        self.assertEqual(smaller.width, 1024)
+        self.assertEqual(smaller.resolve().width, 1024)
         self.assertFalse(capture.set_max_texture_size(1024), "the same size counts as a change")
 
     def test_the_texture_size_also_bounds_float_emission_images(self):
@@ -941,7 +1018,26 @@ class TextureSizeTests(unittest.TestCase):
                           float_buffer=True))
         bpy.context.view_layer.update()
         (pixels,) = [pixels for pixels in self.capture(capture).textures.values() if pixels.float_texels]
-        self.assertEqual(pixels.width, 1024)
+        self.assertEqual(pixels.resolve().width, 1024)
+
+    def test_a_painted_image_is_sent_small_until_painting_pauses(self):
+        capture = sync.SceneCapture()
+        self.capture(capture)
+        capture.paint({"Big"})
+        (painted,) = self.capture(capture).textures.values()
+        self.assertEqual(painted.resolve().width, sync.PAINT_PREVIEW_SIZE)
+        self.assertEqual(capture.finish_painting(), {"Big"})
+        (full,) = self.capture(capture).textures.values()
+        self.assertEqual(full.resolve().width, 2048)
+        self.assertEqual(capture.finish_painting(), set(), "nothing painted since")
+        self.assertFalse(self.capture(capture).textures, "an unchanged image is sent again")
+
+    def test_a_smaller_texture_size_also_bounds_a_painted_image(self):
+        capture = sync.SceneCapture()
+        capture.max_texture_size = 512
+        capture.paint({"Big"})
+        (painted,) = self.capture(capture).textures.values()
+        self.assertEqual(painted.resolve().width, 512)
 
 
 class ClipTests(unittest.TestCase):
