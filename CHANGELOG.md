@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-17
+
 ### Fixed
 
 - Starting the stream of a scene with many images no longer freezes Blender while they are read:
