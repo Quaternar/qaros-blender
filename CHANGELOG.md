@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-17
+
 ### Changed
 
 - **Painting** an image no longer makes the stream stutter, and Blender stays responsive while you
