@@ -8,6 +8,13 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Fixed
+
+- Starting the stream of a scene with many images no longer freezes Blender while they are read:
+  the images are read a few at a time, with Blender redrawing in between, and each textured input
+  shows its constant value until its image arrives. With 50 images of 2048 × 2048, Blender stopped
+  for 1.4 s in one go; now no single stop is longer than about 0.1 s.
+
 ## [0.16.0] - 2026-12-17
 
 ### Changed

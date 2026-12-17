@@ -13,6 +13,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
 from qaros_anari import baking, blender_support, materials, sync, texel_graph, textures  # noqa: E402
+
+# One capture reads every image: these tests check what is read, not when (the read budget has
+# its own tests, DeferredReadTests in test_blender_textures.py).
+sync.IMAGE_READ_SECONDS = float("inf")
 from qaros_anari.texture_graph import SOCKETS  # noqa: E402
 
 SIZE = 32

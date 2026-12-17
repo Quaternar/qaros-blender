@@ -18,6 +18,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
 from qaros_anari import anari, baking, block_compression, sync  # noqa: E402
 
+# One capture reads every image: these tests check what is read, not when (the read budget has
+# its own tests, DeferredReadTests in test_blender_textures.py).
+sync.IMAGE_READ_SECONDS = float("inf")
+
 # Registered by the add-on's register(), which these tests do not run.
 bpy.types.Material.qaros_bake_inputs = baking.bake_inputs_property()
 

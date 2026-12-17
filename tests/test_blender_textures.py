@@ -16,6 +16,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
 from qaros_anari import anari, blender_support, block_compression, materials, sync, textures  # noqa: E402
 
+# One capture reads every image: these tests check what is read, not when (the read budget has
+# its own tests, DeferredReadTests in test_blender_textures.py).
+sync.IMAGE_READ_SECONDS = float("inf")
+
 RED = (1.0, 0.0, 0.0, 1.0)
 BLUE = (0.0, 0.0, 1.0, 1.0)
 
@@ -1038,6 +1042,72 @@ class TextureSizeTests(unittest.TestCase):
         capture.paint({"Big"})
         (painted,) = self.capture(capture).textures.values()
         self.assertEqual(painted.resolve().width, 512)
+
+
+class DeferredReadTests(unittest.TestCase):
+    """Image reads stop at sync.IMAGE_READ_SECONDS per capture (here 0: none in a capture that
+    extracted geometry, one in any other); later captures of the materials left read the rest."""
+
+    class Worker:
+        def __init__(self):
+            self.snapshots = []
+
+        def submit(self, snapshot):
+            self.snapshots.append(snapshot)
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        for i in range(3):
+            plane(f"P{i}", textured_material(f"M{i}", image(f"I{i}", colours=((0.0, 0.0, 1.0, 1.0),) * 2)),
+                  location=(3 * i, 0, 0))
+        bpy.context.view_layer.update()
+        self.budget = sync.IMAGE_READ_SECONDS
+        sync.IMAGE_READ_SECONDS = 0.0
+
+    def tearDown(self):
+        sync.IMAGE_READ_SECONDS = self.budget
+
+    def test_one_capture_reads_until_its_budget_and_later_ones_read_the_rest(self):
+        capture = sync.SceneCapture()
+        first = capture.capture(bpy.context.evaluated_depsgraph_get(), (), True,
+                                materials.material_descriptions(bpy.data.materials))
+        self.assertFalse(first.textures, "the geometry took the capture's time")
+        self.assertEqual(len(capture.deferred_materials), 3)
+        for key in capture.deferred_materials:
+            self.assertIsNone(first.materials[key].base_color_texture, "untextured until read")
+            self.assertFalse(first.materials[key].warnings, "waiting is not a problem to report")
+        sent = set()
+        for _ in range(3):
+            pending = {key: d for key, d in materials.material_descriptions(bpy.data.materials).items()
+                       if key in capture.deferred_materials}
+            later = capture.capture(bpy.context.evaluated_depsgraph_get(), (), False, pending)
+            self.assertEqual(len(later.textures), 1)
+            sent |= set(later.textures)
+            (key,) = [key for key in later.materials if later.materials[key].base_color_texture is not None]
+            np.testing.assert_allclose(later.materials[key].base_color, (0.0, 0.0, 1.0), atol=1e-3)
+        self.assertEqual(len(sent), 3)
+        self.assertFalse(capture.deferred_materials)
+
+    def test_the_streamer_captures_the_materials_left_until_none_is(self):
+        import qaros_anari
+
+        streamer = qaros_anari.Streamer()
+        streamer.device = object()  # running
+        streamer.capture = sync.SceneCapture()
+        streamer.worker = self.Worker()
+        try:
+            streamer.capture_materials()
+            self.assertTrue(bpy.app.timers.is_registered(streamer.read_deferred_timer))
+            for _ in range(2):
+                self.assertEqual(streamer.read_deferred_images(), qaros_anari.DEFERRED_READ_SECONDS)
+            self.assertIsNone(streamer.read_deferred_images(), "the last image read: no more ticks")
+            textured = [d for s in streamer.worker.snapshots for d in s.materials.values()
+                        if d.base_color_texture is not None]
+            self.assertEqual(len(textured), 3)
+            self.assertEqual(sum(len(s.textures) for s in streamer.worker.snapshots), 3)
+        finally:
+            if bpy.app.timers.is_registered(streamer.read_deferred_timer):
+                bpy.app.timers.unregister(streamer.read_deferred_timer)
 
 
 class ClipTests(unittest.TestCase):

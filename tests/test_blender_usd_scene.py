@@ -21,6 +21,10 @@ sys.path.insert(0, str(HERE.parent / "blender"))
 import qaros_anari  # noqa: E402
 from qaros_anari import anari, sync  # noqa: E402
 
+# One capture reads every image: these tests check what is read, not when (the read budget has
+# its own tests, DeferredReadTests in test_blender_textures.py).
+sync.IMAGE_READ_SECONDS = float("inf")
+
 SCENE = HERE / "usd" / "usd_scene.usda"
 SIZE = 256
 EYE_HEIGHT = 3.5  # metres above the floor, looking straight down

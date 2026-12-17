@@ -118,6 +118,11 @@ sequenceDiagram
     packed back to its bytes) and takes its mean from a 256-a-side sample; the sync worker decodes
     and encodes it (`ImagePixels.resolve`, from `SceneMirror.resolved_textures`), as it evaluates
     derived textures (`DerivedPixels`).
+  - One capture reads images only while its time stays within `IMAGE_READ_SECONDS` (predicted from
+    the time per texel of the last read; the first image always, unless the capture's geometry
+    already used the time). The materials left go in `SceneCapture.deferred_materials`, keeping
+    their constants; `Streamer.read_deferred_images` captures them again every
+    `DEFERRED_READ_SECONDS` until none is left, so Blender redraws between reads.
   - Repainted images are sent at most `PAINT_PREVIEW_SIZE` a side while repaints keep coming
     (`SceneCapture.paint`), and in full once none has come for `PAINT_SETTLE_SECONDS`
     (`Streamer.finish_painting`): a full 4096² repaint stalls the stream for about two frames, or

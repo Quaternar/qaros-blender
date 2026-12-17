@@ -55,6 +55,7 @@ class FakeCapture:
         from qaros_anari.baking import BakeQueue
 
         self.bakes = BakeQueue()
+        self.deferred_materials = set()
 
     def capture(self, *args):
         return None

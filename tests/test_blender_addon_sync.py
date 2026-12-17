@@ -25,6 +25,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
 import qaros_anari  # noqa: E402
 from qaros_anari import anari, blender_support, materials, shading, sync, world  # noqa: E402
 
+# One capture reads every image: these tests check what is read, not when (the read budget has
+# its own tests, DeferredReadTests in test_blender_textures.py).
+sync.IMAGE_READ_SECONDS = float("inf")
+
 FOLDER = os.getcwd()
 
 

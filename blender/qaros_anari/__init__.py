@@ -475,6 +475,9 @@ REPAINT_SECONDS = 0.3
 # Painted images are sent small while repaints keep coming (SceneCapture.paint), and in full once
 # none has come for this long (seconds).
 PAINT_SETTLE_SECONDS = 1.0
+# Images one capture left unread (sync.IMAGE_READ_SECONDS) are read by another capture this much
+# later (seconds), so Blender redraws in between.
+DEFERRED_READ_SECONDS = 0.02
 
 
 class Streamer:
@@ -506,6 +509,7 @@ class Streamer:
         # One bound method: bpy.app.timers tells a registered timer by the callable's identity.
         self.flush_repaints_timer = self.flush_repaints
         self.finish_painting_timer = self.finish_painting
+        self.read_deferred_timer = self.read_deferred_images
         self.last_repaint = 0.0  # time.monotonic() of the last flush_repaints that sent images
         self.run_bakes_timer = self.run_bakes
         self.error = None
@@ -709,7 +713,7 @@ class Streamer:
         if wanted == current:
             # Only the studio HDRI's intensity or rotation: the lights again, no geometry.
             depsgraph = bpy.context.evaluated_depsgraph_get()
-            self.worker.submit(self.capture.capture(depsgraph, (), False))
+            self.submit(self.capture.capture(depsgraph, (), False))
             return
         log(f"shading: {shading.LABELS[wanted.mode]}")
         self.resync()
@@ -813,10 +817,31 @@ class Streamer:
         log(f"bake size: {size} x {size} pixels")
         self.capture_materials()
 
+    def submit(self, snapshot):
+        """Hands a capture to the worker; when its image reads ran out of time, the materials left
+        are captured again shortly (read_deferred_images)."""
+        self.worker.submit(snapshot)
+        if self.capture.deferred_materials and not bpy.app.timers.is_registered(self.read_deferred_timer):
+            bpy.app.timers.register(self.read_deferred_timer, first_interval=DEFERRED_READ_SECONDS)
+
+    def read_deferred_images(self):
+        """Captures the materials whose images an earlier capture left unread (one capture's worth of
+        reads), until none is left; Blender redraws in between."""
+        if not self.running or self.stopping or self.capture is None or self.worker is None:
+            return None
+        keys = self.capture.deferred_materials
+        pending = {key: d for key, d in material_descriptions(bpy.data.materials).items() if key in keys}
+        if not pending:
+            keys.clear()  # deleted or renamed since: nothing left to read for them
+            return None
+        self.worker.submit(self.capture.capture(bpy.context.evaluated_depsgraph_get(), (), False, pending))
+        self.schedule_bakes()
+        return DEFERRED_READ_SECONDS if self.capture.deferred_materials else None
+
     def capture_materials(self):
         """Captures every material again (their images and bakes as they are now) for the worker."""
         depsgraph = bpy.context.evaluated_depsgraph_get()
-        self.worker.submit(self.capture.capture(depsgraph, (), False, material_descriptions(bpy.data.materials)))
+        self.submit(self.capture.capture(depsgraph, (), False, material_descriptions(bpy.data.materials)))
         self.schedule_bakes()
 
     def schedule_bakes(self):
@@ -964,8 +989,9 @@ class Streamer:
     def release(self):
         if bpy.app.timers.is_registered(self.run_bakes_timer):
             bpy.app.timers.unregister(self.run_bakes_timer)
-        if bpy.app.timers.is_registered(self.finish_painting_timer):
-            bpy.app.timers.unregister(self.finish_painting_timer)
+        for timer in (self.finish_painting_timer, self.read_deferred_timer):
+            if bpy.app.timers.is_registered(timer):
+                bpy.app.timers.unregister(timer)
         if self.worker is not None:
             self.worker.close()
             self.worker = None
@@ -1013,7 +1039,7 @@ class Streamer:
         full = scene.name != self.scene_name or self.worker.take_failure()
         self.scene_name = scene.name
         descriptions = material_descriptions(bpy.data.materials) if materials else None
-        self.worker.submit(self.capture.capture(depsgraph, dirty, full, descriptions))
+        self.submit(self.capture.capture(depsgraph, dirty, full, descriptions))
         self.schedule_bakes()
         self.follow_selection()
 
@@ -1066,7 +1092,7 @@ class Streamer:
             # A loaded .blend or an undo brings its own Streams to choice.
             self.apply_targets(scene_targets(bpy.context.scene))
             depsgraph = bpy.context.evaluated_depsgraph_get()
-            self.worker.submit(self.capture.capture(depsgraph, (), True, material_descriptions(bpy.data.materials)))
+            self.submit(self.capture.capture(depsgraph, (), True, material_descriptions(bpy.data.materials)))
             self.schedule_bakes()
             self.follow_selection()
 

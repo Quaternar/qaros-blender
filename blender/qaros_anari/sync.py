@@ -38,6 +38,22 @@ GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
 # image's texels, so a repaint costs the stream no visible hitch and arrives quickly; the full image
 # follows once painting pauses.
 PAINT_PREVIEW_SIZE = 1024
+# Image reads one capture may spend on Blender's UI thread (seconds) before it leaves the remaining
+# images to later captures (SceneCapture.capture_textures): about 90 ms per 4096 x 4096 image,
+# 25 ms per 2048 x 2048 one.
+IMAGE_READ_SECONDS = 0.06
+
+
+def source_texels(source):
+    """The texels a capture copies out of Blender to read a texture `source`: those of its images."""
+    images = bpy_images()
+    total = 0
+    for name in baking.source_images(source):
+        image = images.get(name)
+        if image is not None:
+            columns, rows = image.size
+            total += columns * rows
+    return total
 
 
 def bpy_images():
@@ -637,6 +653,11 @@ class SceneCapture:
         self.sent_textures = set()  # image sources whose pixels the worker has had
         self.max_texture_size = textures.MAX_TEXTURE_SIZE  # Texture size preference: longer side, texels
         self.painting = set()  # names of the images being painted, sent at PAINT_PREVIEW_SIZE (paint)
+        # Keys of materials with images not read yet: the reads of one capture ran out of time
+        # (capture_textures); Streamer captures them again until none is left.
+        self.deferred_materials = set()
+        self.read_seconds_per_texel = 0.0  # of the last image read: predicts the next one's time
+        self.capture_started = time.perf_counter()  # perf_counter() at the start of the last capture
         self.bakes = baking.BakeQueue()  # Cycles bakes asked for by materials (baking.py)
         self.bake_size = baking.DEFAULT_BAKE_SIZE  # Bake size preference: square, texels
         self.bump_scales = {}  # bumped material key -> the UV scales its bumps were last drawn at
@@ -645,6 +666,7 @@ class SceneCapture:
     def capture(self, depsgraph, dirty_objects, full, materials=None):
         """`dirty_objects`: names whose evaluated geometry may have changed. `materials`: plain
         descriptions already captured on the UI thread for changed materials."""
+        self.capture_started = time.perf_counter()  # image reads keep the capture within a budget
         snapshot = Snapshot(full)
         snapshot.materials.update(materials or {})
         if dirty_objects:
@@ -863,13 +885,33 @@ class SceneCapture:
         TextureReference.pixels_key). Derived textures are evaluated here too; a baked one waits for
         its bake (Streamer.run_bakes). Each textured input's constant becomes what the image gives on
         average, the fallback of a backend without samplers; an image without pixels (a missing
-        file) leaves the input untextured, with a warning."""
+        file) leaves the input untextured, with a warning.
+        A capture reads no image that would take it past IMAGE_READ_SECONDS from `started` (its
+        start), judged by the time per texel of the reads so far; not even its first image when
+        geometry extracted in it already took it past that: the images left are read by later
+        captures of the materials in `deferred_materials`, whose inputs keep their constant until
+        then, so a scene of many large images does not stop Blender in one go. Those captures
+        extract no geometry, so each reads at least one image."""
+        started = self.capture_started
+        reads = 0
         for key, description in list(snapshot.materials.items()):
+            self.deferred_materials.discard(key)
             kept, changes, warnings = [], {}, []
             for name, texture in getattr(description, "textures", ()):
                 identity = texture.pixels_key
                 if identity not in self.texture_pixels:
+                    costly = texture.source[0] != "baked"  # a bake's pixels are read when it is done
+                    texels = source_texels(texture.source) if costly else 0
+                    expected = time.perf_counter() - started + self.read_seconds_per_texel * texels
+                    over = bool(snapshot.meshes) and time.perf_counter() - started > IMAGE_READ_SECONDS
+                    if costly and (reads or over) and expected > IMAGE_READ_SECONDS:
+                        self.deferred_materials.add(key)
+                        continue
+                    reads += costly
+                    read_started = time.perf_counter()
                     pixels = self.read_pixels(texture, warnings)
+                    if texels:
+                        self.read_seconds_per_texel = (time.perf_counter() - read_started) / texels
                     if pixels is None:
                         if texture.source[0] != "baked":
                             self.texture_pixels[identity] = None

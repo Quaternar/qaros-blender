@@ -15,6 +15,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
 from qaros_anari import baking, blender_support, materials, sync, texel_graph, textures  # noqa: E402
 
+# One capture reads every image: these tests check what is read, not when (the read budget has
+# its own tests, DeferredReadTests in test_blender_textures.py).
+sync.IMAGE_READ_SECONDS = float("inf")
+
 SIZE = 64
 INNER = (slice(3, -3), slice(3, -3))  # a bake's border pixels see the other side of the plane
 bpy.types.Material.qaros_bake_inputs = baking.bake_inputs_property()
