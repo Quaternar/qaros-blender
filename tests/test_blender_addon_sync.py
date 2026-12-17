@@ -1951,6 +1951,48 @@ class SceneSyncTests(unittest.TestCase):
         self.assertEqual(qaros_anari.render_scale_parameter(0.5), 0.5)
         self.assertEqual(qaros_anari.render_scale_parameter(1.0), 1.0)
 
+    def test_images_left_unread_by_the_first_capture_of_a_start_are_read_after_it(self):
+        """Starting the stream of a scene whose images do not fit the first capture's read budget:
+        the follow-up captures run (not only after a later edit) and send every image."""
+        self.tearDown()
+        for i in range(3):
+            img = bpy.data.images.new(f"I{i}", 16, 16, alpha=True)
+            material = bpy.data.materials.new(f"Tex{i}")
+            blender_support.enable_nodes(material)
+            texture = material.node_tree.nodes.new("ShaderNodeTexImage")
+            texture.image = img
+            material.node_tree.links.new(texture.outputs["Color"],
+                                         material.node_tree.nodes["Principled BSDF"].inputs["Base Color"])
+            bpy.ops.mesh.primitive_plane_add(location=(3 * i, 3, 0))
+            bpy.context.active_object.data.materials.append(material)
+        preferences = SimpleNamespace(anari_folder=FOLDER, backend="", max_users=2, render_rate=30,
+                                      app_scale=0.25, render_scale=0.0, near=0.1, far=100.0,
+                                      ambient=0.3, visrtx_materials="physical", max_texture_size="4096",
+                                      bake_size="1024", compress_textures=False)
+        native_set = anari.Device.set
+
+        def offline_set(device, obj, name, data_type, value):
+            native_set(device, obj, name, data_type, 0 if name == "qar.stream" else value)
+
+        try:
+            with patch.object(qaros_anari, "preferences", return_value=preferences), \
+                    patch.object(qaros_anari.Streamer, "library", self.library), \
+                    patch.object(anari.Device, "set", offline_set), \
+                    patch.object(sync, "IMAGE_READ_SECONDS", 0.0):
+                self.streamer.start(bpy.context)
+                self.streamer.joining.join(10)
+                self.assertEqual(len(self.streamer.capture.deferred_materials), 3, "geometry took the time")
+                self.assertTrue(bpy.app.timers.is_registered(self.streamer.read_deferred_timer))
+                while self.streamer.read_deferred_images() is not None:
+                    pass
+                self.assertTrue(self.streamer.worker.wait_idle(30))
+                self.assertEqual(len(self.streamer.mirror.images), 3)
+                self.streamer.stop(wait=True)
+        finally:
+            if self.streamer.running:
+                self.streamer.release()
+            self.setUp()
+
     def test_repeated_device_lifecycles_wait_for_unmapped_frames(self):
         self.tearDown()
         preferences = SimpleNamespace(anari_folder=FOLDER, backend="", max_users=2, render_rate=30,

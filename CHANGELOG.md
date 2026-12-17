@@ -8,6 +8,12 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Fixed
+
+- Starting the stream of a scene with many images sends all of them again. Since 0.16.1 the images
+  the first capture left for later were read only after the next change in Blender, so a scene
+  left untouched streamed its textured inputs as constants.
+
 ## [0.16.1] - 2026-12-17
 
 ### Fixed

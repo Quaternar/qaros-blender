@@ -779,6 +779,7 @@ class Streamer:
         # through the worker, so the UI thread never waits for a target's render.
         self.mirror.apply(self.capture.capture(context.evaluated_depsgraph_get(), (), True))
         self.schedule_bakes()
+        self.schedule_deferred_reads()
         self.worker = SyncWorker(self.mirror, lambda error: log(f"sync failed: {error!r}"))
         self.selection = None
         self.follow_selection()
@@ -821,6 +822,10 @@ class Streamer:
         """Hands a capture to the worker; when its image reads ran out of time, the materials left
         are captured again shortly (read_deferred_images)."""
         self.worker.submit(snapshot)
+        self.schedule_deferred_reads()
+
+    def schedule_deferred_reads(self):
+        """Starts the read_deferred_images timer when a capture left images unread."""
         if self.capture.deferred_materials and not bpy.app.timers.is_registered(self.read_deferred_timer):
             bpy.app.timers.register(self.read_deferred_timer, first_interval=DEFERRED_READ_SECONDS)
 
