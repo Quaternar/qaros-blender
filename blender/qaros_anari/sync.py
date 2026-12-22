@@ -649,7 +649,9 @@ class SceneCapture:
         # How the stream shades (shading.py). A change takes a full capture: Streamer.follow_shading.
         self.shading = Shading()
         self.wire_radius = None
-        self.texture_pixels = {}  # image source -> TexturePixels (None: no pixels), read once
+        # image source -> its pixels (None: no pixels), read once; once sent, a textures.SentPixels
+        # (Quaternar/Quaternar#854): the texels are not kept, the backend has them.
+        self.texture_pixels = {}
         self.sent_textures = set()  # image sources whose pixels the worker has had
         self.max_texture_size = textures.MAX_TEXTURE_SIZE  # Texture size preference: longer side, texels
         self.painting = set()  # names of the images being painted, sent at PAINT_PREVIEW_SIZE (paint)
@@ -937,6 +939,7 @@ class SceneCapture:
                 if identity not in self.sent_textures:
                     snapshot.textures[identity] = pixels
                     self.sent_textures.add(identity)
+                    self.texture_pixels[identity] = textures.SentPixels.of(pixels)
             if changes or warnings or len(kept) != len(getattr(description, "textures", ())):
                 snapshot.materials[key] = dataclasses.replace(
                     description, textures=tuple(kept), warnings=description.warnings + tuple(warnings), **changes
@@ -1910,6 +1913,8 @@ class SyncWorker:
                     # Not again until the full sync that follows a failure; it would fail again.
                     self.mirror.dynamic.clear()
                 self.on_error(error)
+            # Its texels: the backend has its own copy now, and the next wait can be long.
+            snapshot = None
             with self.condition:
                 self.applying = False
                 self.failed = self.failed or failed

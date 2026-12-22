@@ -8,6 +8,12 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Fixed
+
+- Streamed images take less of Blender's memory. Once an image has been sent, the add-on keeps
+  only its mean colour, not its texels, and it no longer makes extra copies of the texels while
+  encoding and uploading them.
+
 ## [0.16.2] - 2026-12-17
 
 ### Fixed

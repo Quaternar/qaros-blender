@@ -31,9 +31,10 @@ HDR_LIMIT = 65504.0
 
 @dataclass(frozen=True)
 class TexturePixels:
-    """One image's texels: `data` is width x height x 4 bytes of RGBA, row 0 at the bottom, sRGB
-    or linear by `encoding`. `mean` is the image's mean texel, linear RGBA: what a backend without
-    samplers draws (through the input's TextureReference.apply)."""
+    """One image's texels: `data` is a buffer of width x height RGBA texels (4 bytes, or 16 for
+    float texels), row 0 at the bottom, sRGB or linear by `encoding`: a byte view of the array they
+    were encoded in (texel_buffer), not a copy of it. `mean` is the image's mean texel, linear RGBA:
+    what a backend without samplers draws (through the input's TextureReference.apply)."""
     width: int
     height: int
     data: bytes = field(repr=False)
@@ -53,6 +54,29 @@ class TexturePixels:
     @property
     def item_bytes(self):
         return 16 if self.float_texels else 4
+
+
+@dataclass(frozen=True)
+class SentPixels:
+    """What a capture still reads of an image the worker has had (SceneCapture.texture_pixels): its
+    mean and how it is encoded. The texels are not kept: the backend has its own copy, and an
+    invalidated image is read again."""
+    mean: tuple[float, float, float, float]
+    encoding: str
+    clipped: bool
+    float_texels: bool
+
+    @classmethod
+    def of(cls, pixels):
+        """The summary of `pixels` (TexturePixels, ImagePixels or DerivedPixels)."""
+        return cls(pixels.mean, pixels.encoding, pixels.clipped, pixels.float_texels)
+
+
+def texel_buffer(pixels):
+    """`pixels` (an array) as TexturePixels.data: a writable flat byte view of a C-contiguous copy
+    only when they are not one already. Writable, so the device array is filled from it without a
+    temporary copy (anari.Device._fill)."""
+    return memoryview(np.ascontiguousarray(pixels)).cast("B")
 
 
 def linear_to_srgb(values):
@@ -117,8 +141,8 @@ def float_pixels(pixels, max_size, border=False):
     step = max(1, max(pixels.shape[:2]) // 256)
     mean = tuple(float(c) for c in pixels[::step, ::step].astype(np.float64).mean(axis=(0, 1)))
     pixels = bordered(pixels, border)
-    data = np.ascontiguousarray(pixels, dtype=np.float32)
-    return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), mean, "linear", float_texels=True)
+    data = texel_buffer(pixels.astype(np.float32, copy=False))
+    return TexturePixels(pixels.shape[1], pixels.shape[0], data, mean, "linear", float_texels=True)
 
 
 def texture_pixels(image, max_size=MAX_TEXTURE_SIZE, encoding="srgb", border=False):
@@ -286,8 +310,8 @@ class ImagePixels:
         values = self.values
         if self.float_texels:
             pixels = bordered(box_downsample(self.decoded(values), min(self.max_size, MAX_HDR_TEXTURE_SIZE)), self.border)
-            data = np.ascontiguousarray(pixels, dtype=np.float32)
-            return TexturePixels(pixels.shape[1], pixels.shape[0], data.tobytes(), self.mean, "linear", float_texels=True)
+            data = texel_buffer(pixels.astype(np.float32, copy=False))
+            return TexturePixels(pixels.shape[1], pixels.shape[0], data, self.mean, "linear", float_texels=True)
         if not self.is_float and self.display == (self.encoding == "srgb"):
             # The bytes are already the values sent: no decoding at all.
             pixels = box_downsample_bytes(rgba_bytes(values), self.max_size)
@@ -299,8 +323,8 @@ class ImagePixels:
 
             in_bands(values.shape[0], decode_band, evaluation_threads())
             pixels = np.round(box_downsample(decoded, self.max_size) * 255.0).astype(np.uint8)
-        pixels = np.ascontiguousarray(bordered(pixels, self.border))
-        return TexturePixels(pixels.shape[1], pixels.shape[0], pixels.tobytes(), self.mean, self.encoding, self.clipped)
+        pixels = bordered(pixels, self.border)
+        return TexturePixels(pixels.shape[1], pixels.shape[0], texel_buffer(pixels), self.mean, self.encoding, self.clipped)
 
 
 @dataclass(frozen=True, eq=False)
@@ -445,8 +469,8 @@ def encoded_linear(pixels, clipped, encoding, max_size, border, threads=1):
         data[start:stop] = np.rint(band * 255.0)
 
     in_bands(pixels.shape[0], encode_band, threads)
-    data = np.ascontiguousarray(bordered(data, border))
-    return TexturePixels(data.shape[1], data.shape[0], data.tobytes(), mean, encoding, clipped)
+    data = bordered(data, border)
+    return TexturePixels(data.shape[1], data.shape[0], texel_buffer(data), mean, encoding, clipped)
 
 
 # Derived textures are evaluated in bands of this many rows: each band's temporaries stay small, and

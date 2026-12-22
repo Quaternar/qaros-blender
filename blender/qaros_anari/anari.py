@@ -129,6 +129,17 @@ def _strings(pointer):
     return tuple(result)
 
 
+def source_pointer(data, view):
+    """What memmove copies an array's `data` (its byte `view`) from, without a temporary copy of a
+    large texture: `bytes` and writable buffers are read in place; only a read-only buffer of another
+    kind is copied first."""
+    if isinstance(data, bytes):
+        return data
+    if not view.readonly:
+        return (ctypes.c_char * len(view)).from_buffer(view)
+    return (ctypes.c_char * len(view)).from_buffer_copy(view)
+
+
 class MaterialSupport:
     """A device's copied material metadata; safe to read without calling ANARI during a render."""
 
@@ -376,7 +387,7 @@ class Device:
                     view = memoryview(data).cast("B")
                     if item_bytes is not None and len(view) != count * item_bytes:
                         raise AnariError("Array data has the wrong size")
-                    ctypes.memmove(pointer, (ctypes.c_char * len(view)).from_buffer_copy(view), len(view))
+                    ctypes.memmove(pointer, source_pointer(data, view), len(view))
             finally:
                 self.api.anariUnmapArray(self.handle, array)
         return array

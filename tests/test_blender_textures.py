@@ -1014,6 +1014,17 @@ class TextureSizeTests(unittest.TestCase):
         self.assertEqual(smaller.resolve().width, 1024)
         self.assertFalse(capture.set_max_texture_size(1024), "the same size counts as a change")
 
+    def test_a_sent_image_keeps_only_its_summary_in_the_capture(self):
+        capture = sync.SceneCapture()
+        first = self.capture(capture)
+        (sent,) = first.textures.values()
+        (kept,) = capture.texture_pixels.values()
+        self.assertIsInstance(kept, textures.SentPixels, "the capture keeps a sent image's texels")
+        self.assertEqual(kept.mean, sent.mean)
+        second = self.capture(capture)
+        self.assertFalse(second.textures, "an unchanged image is sent again")
+        self.assertEqual(second.materials, first.materials, "the input's constant changes without the texels")
+
     def test_the_texture_size_also_bounds_float_emission_images(self):
         capture = sync.SceneCapture()
         capture.max_texture_size = 1024
