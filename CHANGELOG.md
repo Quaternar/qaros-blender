@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-22
+
 ### Fixed
 
 - Streamed images take less of Blender's memory. Once an image has been sent, the add-on keeps
