@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import anari, baking, block_compression, texel_graph, textures
+from . import anari, baking, block_compression, freed_memory, texel_graph, textures
 from .materials import (
     COLOR_KEY_PREFIX,
     FALLBACK_MATERIAL,
@@ -1913,8 +1913,12 @@ class SyncWorker:
                     # Not again until the full sync that follows a failure; it would fail again.
                     self.mirror.dynamic.clear()
                 self.on_error(error)
-            # Its texels: the backend has its own copy now, and the next wait can be long.
+            # Its texels: the backend has its own copy now, and the next wait can be long. Blender's
+            # allocator keeps them cached until asked to give them back.
+            sent_texels = snapshot is not None and bool(snapshot.textures)
             snapshot = None
+            if sent_texels:
+                freed_memory.release()
             with self.condition:
                 self.applying = False
                 self.failed = self.failed or failed

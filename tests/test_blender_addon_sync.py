@@ -2178,6 +2178,23 @@ class SyncWorkerTests(unittest.TestCase):
         self.assertTrue(worker.take_failure())
         self.assertFalse(worker.take_failure())
 
+    def test_the_allocator_gives_texels_back_after_an_apply_that_sent_images(self):
+        mirror = SlowMirror()
+        mirror.release.set()
+        with patch.object(sync.freed_memory, "release") as release:
+            worker = sync.SyncWorker(mirror, lambda error: None)
+            try:
+                worker.submit(self.snapshot("untextured"))
+                self.assertTrue(worker.wait_idle(10))
+                release.assert_not_called()
+                textured = self.snapshot("textured")
+                textured.textures["image"] = object()
+                worker.submit(textured)
+                self.assertTrue(worker.wait_idle(10))
+            finally:
+                worker.close()
+        release.assert_called_once_with()
+
 
 if __name__ == "__main__":
     # Blender owns the arguments before --; optional unittest selections follow it.

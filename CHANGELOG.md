@@ -12,7 +12,9 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 - Streamed images take less of Blender's memory. Once an image has been sent, the add-on keeps
   only its mean colour, not its texels, and it no longer makes extra copies of the texels while
-  encoding and uploading them.
+  encoding and uploading them. On Windows the freed texels also go back to the system after each
+  upload; Blender's allocator used to keep them. 50 images of 2048 × 2048 now cost about 0.9 GB
+  (VisGL) to 1 GB (VisRTX) less.
 
 ## [0.16.2] - 2026-12-17
 

@@ -1570,6 +1570,50 @@ class TransmissionThinFilmTests(unittest.TestCase):
             self.assertIsNotNone(reason("visgl", ()))
 
 
+def private_bytes():
+    """This process's private memory (Windows), as Task Manager's commit size shows it."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage",
+                "PeakPagefileUsage", "PrivateUsage")]
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    counters = Counters()
+    counters.cb = ctypes.sizeof(counters)
+    kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
+    return counters.PrivateUsage
+
+
+@unittest.skipUnless(sys.platform == "win32", "Blender replaces malloc with TBB's only on Windows")
+class FreedMemoryTests(unittest.TestCase):
+    def test_texels_freed_on_the_worker_leave_blenders_memory(self):
+        from qaros_anari import freed_memory
+        import gc
+        import threading
+
+        texels = [[np.full((2048, 2048, 4), index, np.uint8) for index in range(10)]]  # 160 MB
+        allocated = private_bytes()
+        released = []
+
+        def worker():  # SceneCapture reads on Blender's thread, the SyncWorker frees and releases
+            texels[0] = None
+            gc.collect()
+            released.append(freed_memory.release())
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        self.assertEqual(released, [True], "tbbmalloc is not Blender's allocator any more")
+        self.assertLess(private_bytes(), allocated - 100 * 2**20, "the freed texels stayed in Blender")
+
+
 if __name__ == "__main__":
     result = unittest.main(argv=[sys.argv[0]], exit=False).result
     sys.exit(0 if result.wasSuccessful() else 1)
