@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-22
+
 ### Added
 
 - Image textures read through **Texture Coordinate** **Generated** and **Object** (the object
