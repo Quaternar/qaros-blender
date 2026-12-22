@@ -4,7 +4,9 @@ from dataclasses import dataclass, replace
 import math
 
 from . import anari, blender_support
-from .texture_graph import SOCKETS, Affine, TextureReference, column_major, diagonal, rows  # noqa: F401
+from .texture_graph import (  # noqa: F401
+    MAX_CHANNELS, SOCKETS, Affine, TextureReference, column_major, coordinate_channels, diagonal, rows,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,12 +272,12 @@ def material_description(material):
     )
     thin_film_thickness = scalar_input(node, "Thin Film Thickness", 0.0, warnings, "no thin film")
     thin_film_ior = max(1.0, scalar_input(node, "Thin Film IOR", 1.33, warnings, "IOR 1.33"))
-    # "" is the mesh's active render UV map, unknown here: only two named maps surely differ. A glTF
-    # import names its one map on the Normal Map node and leaves the image nodes on the default.
-    uv_maps = {texture.uv_map for texture in textures.values()} - {""}
-    if len(uv_maps) > 1:
-        first = next(iter(textures.values())).uv_map or "the active render UV map"
-        warnings.append(f"Images read different UV maps; all are drawn through {first}.")
+    # A vertex carries two coordinate channels (texture_graph.coordinate_channels). "" is the mesh's
+    # active render UV map, unknown here: it counts as a channel of its own beside a named map.
+    channels = coordinate_channels(tuple(textures.items()))
+    if len(channels) > MAX_CHANNELS:
+        warnings.append(f"Images read {len(channels)} different texture coordinates; "
+                        f"those past the first {MAX_CHANNELS} are drawn through the first.")
     return MaterialDescription(
         base_color, opacity, metallic, roughness, emission_color, emission_strength,
         is_principled=True, warnings=tuple(warnings), viewport_color=viewport[:3],

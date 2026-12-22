@@ -16,6 +16,11 @@ reads are the ones that fit that form exactly:
 | Mix (Color, Mix or Multiply) with a constant factor and a constant other colour | `outTransform` scale, `outOffset` |
 | Normal Map (Tangent space) into Normal | the image as a tangent-space normal map |
 
+Texture Coordinate Generated or Object, and Image Texture projection Sphere, Tube or Box, are not
+an affine step on a UV map: the mesh computes them per vertex (Coordinates, sync.corner_coordinates)
+and the sampler reads them as they are. A vertex carries two coordinate channels
+(vertex.attribute0, vertex.attribute1): images reading a third are drawn through the first.
+
 Anything else is not repeated by the sampler. The input then streams a texture of its own:
 the graph evaluated per texel when it reads only UV-mapped images (texel_graph.py), else, when the
 material opts in, a Cycles bake (baking.py); failing both it keeps its constant fallback and the
@@ -70,10 +75,19 @@ class TextureReference:
     in_transform: tuple | None = None
     out_transform: tuple | None = None
     out_offset: tuple | None = None
+    # Coordinates the mesh computes per vertex (Coordinates), None: the UV map `uv_map` as it is,
+    # through `in_transform`. Set for Generated or Object coordinates and Sphere, Tube or Box
+    # projection; the Mapping is then part of them and `in_transform` is None.
+    coordinates: "Coordinates | None" = None
 
     @property
     def clip(self):
         return self.extension == "clip"
+
+    @property
+    def channel(self):
+        """The per-vertex values this image reads: one vertex attribute per distinct channel."""
+        return self.coordinates if self.coordinates is not None else ("uv", self.uv_map)
 
     @property
     def pixels_key(self):
@@ -85,6 +99,41 @@ class TextureReference:
         matrix = rows(self.out_transform) if self.out_transform else IDENTITY
         offset = self.out_offset or (0.0, 0.0, 0.0, 0.0)
         return tuple(sum(matrix[r][c] * texel[c] for c in range(4)) + offset[r] for r in range(4))
+
+
+@dataclass(frozen=True, slots=True)
+class Coordinates:
+    """Texture coordinates the add-on computes per vertex, Blender's Image Texture lookup up to the
+    image read: `source` uv (the UV map `target`, "" the active render map), generated (the mesh's
+    texture space) or object (the object `target`'s space, "" the mesh's own), then `mapping` (a
+    Mapping's column-major matrix, None the identity), then `projection` (FLAT, SPHERE, TUBE, BOX)."""
+
+    source: str = "uv"
+    target: str = ""
+    mapping: tuple | None = None
+    projection: str = "FLAT"
+
+
+# A vertex carries at most this many coordinate channels: vertex.attribute0 and vertex.attribute1.
+MAX_CHANNELS = 2
+
+
+def coordinate_channels(textures):
+    """The distinct channels of `textures` ((input key, TextureReference) pairs) in attribute order:
+    plain UV maps first, so a material whose images all read UV maps sends them as it always did,
+    then computed coordinates. Only the first MAX_CHANNELS are sent."""
+    channels = []
+    for _key, texture in textures:
+        if texture.channel not in channels:
+            channels.append(texture.channel)
+    return tuple(sorted(channels, key=lambda channel: isinstance(channel, Coordinates)))
+
+
+def channel_slot(textures, texture):
+    """The vertex attribute (0 or 1) `texture` reads among `textures`; past MAX_CHANNELS, the first."""
+    channels = coordinate_channels(textures)
+    slot = channels.index(texture.channel) if texture.channel in channels else 0
+    return slot if slot < MAX_CHANNELS else 0
 
 
 IDENTITY = tuple(tuple(1.0 if r == c else 0.0 for c in range(4)) for r in range(4))
@@ -431,13 +480,31 @@ def normal_strength(strength):
     return Affine(diagonal((s, s, s, 1.0)), (0.5 - 0.5 * s, 0.5 - 0.5 * s, 1.0 - s, 0.0))
 
 
+def coordinate_source(node, output):
+    """(source, target) of a Vector chain's first node: Coordinates.source and .target."""
+    if node.type == "UVMAP":
+        return "uv", node.uv_map
+    if node.type == "TEX_COORD" and output.name == "UV":
+        return "uv", ""
+    if node.type == "TEX_COORD" and output.name == "Generated":
+        return "generated", ""
+    if node.type == "TEX_COORD" and output.name == "Object":
+        if getattr(node, "from_instancer", False):
+            raise Unsupported("Object texture coordinates From Instancer")
+        return "object", node.object.name if node.object is not None else ""
+    raise Unsupported(
+        f"texture coordinates from {node.bl_label} ({output.name}); UV maps, Generated and Object are streamed"
+    )
+
+
 def vector_chain(texture):
-    """(UV map name, inTransform column-major or None) of the Image Texture's Vector input."""
+    """(source, target, inTransform column-major or None) of the Image Texture's Vector input: see
+    Coordinates. An unlinked Vector reads the active render UV map, as Blender's does on a mesh."""
     from mathutils import Matrix
 
     socket = texture.inputs.get("Vector")
     transform = Matrix.Identity(4)
-    uv_map = ""
+    source, target = "uv", ""
     while socket is not None:
         found = upstream(socket)
         if found is None:
@@ -447,16 +514,24 @@ def vector_chain(texture):
             transform = transform @ mapping_matrix(node)
             socket = node.inputs.get("Vector")
             continue
-        if node.type == "UVMAP":
-            uv_map = node.uv_map
-        elif node.type == "TEX_COORD" and output.name == "UV":
-            pass
-        else:
-            raise Unsupported(f"texture coordinates from {node.bl_label} ({output.name}); only UV maps are streamed")
+        source, target = coordinate_source(node, output)
         break
     if transform == Matrix.Identity(4):
-        return uv_map, None
-    return uv_map, column_major(transform)
+        return source, target, None
+    return source, target, column_major(transform)
+
+
+def image_coordinates(texture, uv_override, warnings, socket_name):
+    """(uv_map, in_transform, Coordinates or None) of an Image Texture: a UV map through Flat
+    projection stays a UV map the sampler transforms; anything else is computed per vertex."""
+    source, target, in_transform = vector_chain(texture)
+    if source == "uv" and texture.projection == "FLAT":
+        return target or uv_override, in_transform, None
+    if texture.projection == "BOX" and texture.projection_blend > 0.0:
+        warnings.append(f"{socket_name}: Box projection Blend is drawn as 0 (one side per face).")
+    if source == "uv":
+        target = target or uv_override
+    return "", None, Coordinates(source, target, in_transform, texture.projection)
 
 
 def mapping_matrix(node):
@@ -717,7 +792,7 @@ def principled_textures(shader, warnings, bake=None):
             streamed, note = image_kind(image)
             if not streamed:
                 raise UnreadableImage(note)
-            uv_map, in_transform = vector_chain(texture)
+            uv_map, in_transform, coordinates = image_coordinates(texture, uv_override, warnings, socket_name)
         except Unsupported as reason:
             reported.add(key)
             reference, why = fallback_texture(key, socket, kind, encoding, reason, bake, shader.inputs.get(socket_name))
@@ -728,11 +803,9 @@ def principled_textures(shader, warnings, bake=None):
             continue
         if note:
             warnings.append(f"{socket_name}: {note}.")
-        if texture.projection != "FLAT":
-            warnings.append(f"{socket_name}: Image Texture projection {texture.projection.title()} is drawn as Flat.")
         found.append((key, TextureReference(
             source=image_source(image),
-            uv_map=uv_map or uv_override,
+            uv_map=uv_map,
             # ANARI filters only nearest and linear: Cubic and Smart are drawn Linear (a deliberate limit).
             interpolation="nearest" if texture.interpolation == "Closest" else "linear",
             extension=EXTENSIONS.get(texture.extension, "repeat"),
@@ -741,6 +814,7 @@ def principled_textures(shader, warnings, bake=None):
             in_transform=in_transform,
             out_transform=None if affine.identity else column_major(affine.matrix),
             out_offset=None if affine.identity or not any(affine.offset) else affine.offset,
+            coordinates=coordinates,
         )))
         reported.add(key)
     return tuple(found), reported

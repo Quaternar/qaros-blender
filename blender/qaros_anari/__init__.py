@@ -1025,11 +1025,14 @@ class Streamer:
         if not self.running or baking.ACTIVE or baking.is_bake_datablock(scene.name):
             return
         dirty = set()
+        moved = set()
         materials = False
         for update in depsgraph.updates:
             datablock = update.id
             if baking.is_bake_datablock(getattr(datablock, "name", "")):
                 continue
+            if isinstance(datablock, bpy.types.Object) and update.is_updated_transform:
+                moved.add(datablock.original.name)
             if isinstance(datablock, bpy.types.Object) and update.is_updated_geometry:
                 dirty.add(datablock.original.name)
             elif isinstance(datablock, (bpy.types.Material, bpy.types.NodeTree)):
@@ -1039,6 +1042,8 @@ class Streamer:
                 dirty.update(obj.name for obj in bpy.data.objects if obj.data == data)
             elif isinstance(datablock, bpy.types.Image):
                 self.note_repaint(datablock.original.name)
+        # Object texture coordinates of a named object are computed per vertex from both transforms.
+        dirty |= self.capture.moved_dependents(moved)
         if scene.name != self.scene_name:
             self.apply_targets(scene_targets(scene))
         full = scene.name != self.scene_name or self.worker.take_failure()

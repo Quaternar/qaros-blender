@@ -8,6 +8,16 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+### Added
+
+- Image textures read through **Texture Coordinate** **Generated** and **Object** (the object
+  itself or a named one, through a **Mapping**) and the Image Texture projections **Sphere**,
+  **Tube** and **Box** now stream; they used to be drawn through the UV map as Flat. The stream
+  works them out per vertex: Box gives each face one side (as Blend 0, with a note for a higher
+  Blend), and Generated follows the surface after its modifiers.
+- A material's images may read two UV maps (or a UV map and Generated or Object coordinates); they
+  used to be drawn through the first. A third is still drawn through the first, with a note.
+
 ## [0.16.3] - 2026-12-22
 
 ### Fixed

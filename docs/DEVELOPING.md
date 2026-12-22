@@ -127,9 +127,16 @@ sequenceDiagram
     (`SceneCapture.paint`), and in full once none has come for `PAINT_SETTLE_SECONDS`
     (`Streamer.finish_painting`): a full 4096² repaint stalls the stream for about two frames, or
     spends most of a second in BC7 encoding with **Compress textures**.
-  - Parts: `(positions, normals, indices, key[, uvs[, tangents]])`; `part_uvs`, `part_tangents`,
-    `part_tangents_from` (per welded vertex, n-gons too).
-  - `SceneMirror`: one array per `(source, encoding)`, one `image2D` sampler per `TextureReference`;
+  - Parts: `(positions, normals, indices, key[, attribute0, tangents, attribute1])`, the last three
+    on textured parts, each None when absent; `part_uvs`, `part_tangents`, `part_coordinates`,
+    `part_tangents_from` (per welded vertex, n-gons too, from the normal map's channel).
+  - Texture coordinates: `TextureReference.channel` is a UV map, or `Coordinates` (Generated,
+    Object, a UV map through Sphere/Tube/Box; Mapping folded in) that `sync.corner_coordinates`
+    works out per corner as Cycles does per pixel. `coordinate_channels` orders a material's
+    channels (UV maps first) onto `vertex.attribute0` and `attribute1`; Object coordinates of a
+    named object are worked out again when either object moves (`SceneCapture.moved_dependents`).
+  - `SceneMirror`: one array per `(source, encoding)`, one `image2D` sampler per
+    `(TextureReference, attribute slot)`;
     `resolve_textures` swaps references for samplers or constants; parameters no longer sent are
     unset.
   - Tests: `test_blender_textures.py` (no device), `test_blender_textures_rendered.py` (device,

@@ -25,7 +25,7 @@ from .materials import (
     material_export,
     material_key,
 )
-from .texture_graph import SOCKETS, clip_in_transform
+from .texture_graph import MAX_CHANNELS, SOCKETS, Coordinates, channel_slot, clip_in_transform, coordinate_channels
 from .shading import WIRE_KEY, WIRE_MATERIAL, Shading, shaded_description, wire_radius
 from .world import image_pixels, image_source, studio_environment, world_environment
 
@@ -122,6 +122,130 @@ def corner_uvs(mesh, name=""):
     return uvs.reshape(-1, 2)
 
 
+def texture_space(evaluated, positions):
+    """(location, half size) of the Generated coordinates' box: the object data's texture space
+    (Auto Texture Space: its bounds), else the bounds of `positions`. A flat side gets size 1, as
+    Blender gives it."""
+    data = getattr(evaluated, "data", None)
+    location = getattr(data, "texture_space_location", None)
+    size = getattr(data, "texture_space_size", None)
+    if location is None or size is None:
+        low, high = positions.min(axis=0), positions.max(axis=0)
+        location, size = (low + high) * 0.5, (high - low) * 0.5
+    location = np.asarray(location, dtype=np.float64)
+    size = np.asarray(size, dtype=np.float64)
+    return location, np.where(np.abs(size) < 1e-12, 1.0, size)
+
+
+def object_space(evaluated, target):
+    """The 4x4 taking `evaluated`'s local positions into object `target`'s space; None for its own
+    space or a target that no longer exists."""
+    if not target:
+        return None
+    import bpy
+
+    other = bpy.data.objects.get(target)
+    if other is None:
+        return None
+    return np.array(other.matrix_world.inverted_safe() @ evaluated.matrix_world, dtype=np.float64)
+
+
+def corner_polygons(mesh):
+    """Each corner's polygon index (Blender stores a polygon's corners contiguously, in order)."""
+    totals = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", totals)
+    return np.repeat(np.arange(len(totals), dtype=np.int32), totals), totals
+
+
+def project(points, projection, normals=None):
+    """Blender's Image Texture projection of `points` (corners, 3) to (corners, 2), as Cycles
+    computes it. Box takes the corners' object-space `normals`: the side facing the normal's largest
+    axis (Blend 0)."""
+    x, y, z = points[:, 0], points[:, 1], points[:, 2]
+    if projection == "SPHERE" or projection == "TUBE":
+        x, y, z = (x - 0.5) * 2.0, (y - 0.5) * 2.0, (z - 0.5) * 2.0
+        radial = np.hypot(x, y)
+        u = np.where(radial > 0.0, 0.5 - np.arctan2(x, y) / (2.0 * np.pi), 0.0)
+        if projection == "TUBE":
+            v = np.where(radial > 0.0, (z + 1.0) * 0.5, 0.0)
+        else:
+            length = np.sqrt(x * x + y * y + z * z)
+            cosine = np.clip(z / np.where(length > 0.0, length, 1.0), -1.0, 1.0)
+            v = np.where(length > 0.0, 1.0 - np.arccos(cosine) / np.pi, 0.0)
+        return np.stack([u, v], axis=1)
+    if projection == "BOX":
+        axis = np.argmax(np.abs(normals), axis=1)
+        side = normals[np.arange(len(normals)), axis]
+        u = np.select([axis == 0, axis == 1], [np.where(side < 0.0, 1.0 - y, y), np.where(side > 0.0, 1.0 - x, x)],
+                      np.where(side > 0.0, 1.0 - y, y))
+        v = np.select([axis == 0, axis == 1], [z, z], x)
+        return np.stack([u, v], axis=1)
+    return np.stack([x, y], axis=1)
+
+
+def close_wrap_seams(values, polygons, totals, poles):
+    """Sphere and Tube wrap u from 1 back to 0 within a polygon; Blender evaluates per pixel, a
+    vertex attribute interpolates across the whole range. Lifts the low side of such a polygon past 1
+    (the sampler repeats), which also splits the welded vertices at the seam. A corner on the axis
+    (`poles`: u undefined, 0 in Cycles, which no pixel quite reaches) takes its polygon's mean u."""
+    if not len(totals):
+        return values
+    starts = np.concatenate([[0], np.cumsum(totals)[:-1]])
+    u = values[:, 0]
+    defined = np.where(poles, np.nan, u)
+    spread = np.fmax.reduceat(defined, starts) - np.fmin.reduceat(defined, starts)
+    wraps = (np.nan_to_num(spread) > 0.5)[polygons]
+    u = np.where(wraps & (u < 0.5), u + 1.0, u)
+    counts = np.add.reduceat((~poles).astype(np.float64), starts)
+    means = np.add.reduceat(np.where(poles, 0.0, u), starts) / np.maximum(counts, 1.0)
+    values[:, 0] = np.where(poles & (counts > 0)[polygons], means[polygons], u)
+    return values
+
+
+def corner_coordinates(evaluated, mesh, channel, positions, uv_maps):
+    """`channel` (TextureReference.channel) of `mesh` per corner as float32 (corners, 2), or None
+    without the UV map it reads. `positions` are the corners' local positions; `uv_maps` caches the
+    mesh's UV maps by name."""
+    if not isinstance(channel, Coordinates):
+        _uv, name = channel
+        if name not in uv_maps:
+            uv_maps[name] = corner_uvs(mesh, name)
+        return uv_maps[name]
+    if channel.source == "uv":
+        uvs = corner_coordinates(evaluated, mesh, ("uv", channel.target), positions, uv_maps)
+        if uvs is None:
+            return None
+        points = np.concatenate([uvs.astype(np.float64), np.zeros((len(uvs), 1))], axis=1)
+    elif channel.source == "generated":
+        location, size = texture_space(evaluated, positions)
+        points = (positions.astype(np.float64) - location) / size * 0.5 + 0.5
+    else:
+        points = positions.astype(np.float64)
+        space = object_space(evaluated, channel.target)
+        if space is not None:
+            points = points @ space[:3, :3].T + space[:3, 3]
+    if channel.mapping is not None:
+        mapping = np.array(channel.mapping, dtype=np.float64).reshape(4, 4).T
+        points = points @ mapping[:3, :3].T + mapping[:3, 3]
+    normals = None
+    polygons, totals = corner_polygons(mesh)
+    if channel.projection == "BOX":
+        polygon_normals = np.empty(len(mesh.polygons) * 3, dtype=np.float32)
+        mesh.polygons.foreach_get("normal", polygon_normals)
+        normals = polygon_normals.reshape(-1, 3)[polygons]
+    values = project(points, channel.projection, normals)
+    if channel.projection in ("SPHERE", "TUBE"):
+        poles = (np.abs(points[:, 0] - 0.5) < 1e-6) & (np.abs(points[:, 1] - 0.5) < 1e-6)
+        values = close_wrap_seams(values, polygons, totals, poles)
+    return np.ascontiguousarray(values, dtype=np.float32)
+
+
+def coordinate_targets(textures):
+    """Names of the objects whose space `textures` read (Object coordinates of a named object)."""
+    return {texture.coordinates.target for _key, texture in textures
+            if texture.coordinates is not None and texture.coordinates.source == "object" and texture.coordinates.target}
+
+
 def weld_corners(corners, corner_vertices, normals=None, uvs=None):
     """One output vertex per (Blender vertex, normal, UV) among `corners`, the triangle corner
     indices of one part; the normal is left out when `normals` is None (flat faces, sent without
@@ -137,7 +261,7 @@ def weld_corners(corners, corner_vertices, normals=None, uvs=None):
         if normals is not None:
             fields.append(("normal", np.float32, 3))
         if uvs is not None:
-            fields.append(("uv", np.float32, 2))
+            fields.append(("uv", np.float32, uvs.shape[1]))  # every coordinate channel
         keys = np.empty(len(corners), dtype=fields)
         keys["vertex"] = corner_vertices[corners]
         if normals is not None:
@@ -210,14 +334,17 @@ def slot_groups(material, in_slot, indices, colors):
     return groups
 
 
-def mesh_parts(evaluated, materials):
+def mesh_parts(evaluated, materials, targets=None):
     """One part per used material slot (or attribute colour of a slot without one) and shading of
     `evaluated`: (positions, normals, triangles, material key) as arrays the worker can send without
     bpy. Flat-shaded faces form their own part with normals None: every backend then shades with the
     geometric normal, and their corners can share vertices (3.5 times faster on VisGL than one
     vertex per corner). None when it has no faces. Adds a plain description of every material it
-    uses to `materials`. A part whose material draws an image carries a fifth item, its UVs
-    (float32 (vertices, 2), ANARI's vertex.attribute0); part_uvs reads it."""
+    uses to `materials`. A part whose material draws an image carries three more items: its first
+    texture coordinates (float32 (vertices, 2), vertex.attribute0; part_uvs), the normal map's
+    tangents (part_tangents) and its second texture coordinates (vertex.attribute1;
+    part_coordinates), each None when absent. Coordinates are in object space, so merged chunks
+    keep them. `targets`, a set, receives the objects whose space the coordinates read."""
     mesh = evaluated.to_mesh()
     try:
         if mesh is None or not mesh.polygons:
@@ -226,6 +353,7 @@ def mesh_parts(evaluated, materials):
         material_slots = evaluated.material_slots
         colors = corner_colors(mesh, corner_vertices)
         uv_maps = {}  # UV map name -> per-corner UVs, read once per mesh
+        computed = {}  # channel -> per-corner coordinates, computed once per mesh
         parts = []
         for slot in np.unique(slots):
             material = material_slots[int(slot)].material if slot < len(material_slots) else None
@@ -233,28 +361,34 @@ def mesh_parts(evaluated, materials):
                 if key not in materials:
                     materials[key] = description if description is not None else material_description(material)
                 textures = getattr(materials[key], "textures", ())
-                uvs = None
-                if textures:
-                    uv_map = textures[0][1].uv_map  # one UV map per material (materials.py warns)
-                    if uv_map not in uv_maps:
-                        uv_maps[uv_map] = corner_uvs(mesh, uv_map)
-                    uvs = uv_maps[uv_map]
-                normal_mapped = uvs is not None and any(name == "normal" for name, _texture in textures)
+                channels = coordinate_channels(textures)[:MAX_CHANNELS]
+                for channel in channels:
+                    if channel not in computed:
+                        computed[channel] = corner_coordinates(evaluated, mesh, channel, positions, uv_maps)
+                if targets is not None:
+                    targets.update(coordinate_targets(textures))
+                values = [computed[channel] for channel in channels] + [None] * (MAX_CHANNELS - len(channels))
+                normal = next((texture for name, texture in textures if name == "normal"), None)
+                tangent_values = values[channel_slot(textures, normal)] if normal is not None else None
+                welded = [v for v in values if v is not None]
+                weld_values = np.concatenate(welded, axis=1) if welded else None
                 for flat_faces in (False, True):
                     selected = indices[selected_triangles & (flat == flat_faces)]
                     if not len(selected):
                         continue
-                    used, remapped = weld_corners(selected, corner_vertices, None if flat_faces else normals, uvs)
+                    used, remapped = weld_corners(selected, corner_vertices, None if flat_faces else normals, weld_values)
                     part = (
                         np.ascontiguousarray(positions[used]),
                         None if flat_faces else np.ascontiguousarray(normals[used]),
                         np.ascontiguousarray(remapped),
                         key,
                     )
-                    if uvs is not None:
-                        part += (np.ascontiguousarray(uvs[used]),)
-                    if normal_mapped:
-                        part += (part_tangents_from(part[0], part[1], part[2], part[4]),)
+                    if channels:
+                        first, second = (None if v is None else np.ascontiguousarray(v[used]) for v in values)
+                        tangents = None
+                        if tangent_values is not None:
+                            tangents = part_tangents_from(part[0], part[1], part[2], tangent_values[used])
+                        part += (first, tangents, second)
                     parts.append(part)
         return parts
     finally:
@@ -292,6 +426,11 @@ def is_wire(part):
 def part_uvs(part):
     """A part's per-vertex UVs, or None: only parts whose material draws an image carry them."""
     return part[4] if len(part) > 4 else None
+
+
+def part_coordinates(part):
+    """A part's second per-vertex texture coordinates (vertex.attribute1), or None."""
+    return part[6] if len(part) > 6 else None
 
 
 def uv_areas(part):
@@ -438,6 +577,7 @@ def same_mesh_parts(previous, current):
     return len(previous) == len(current) and all(
         old[3] == new[3] and all(same(left, right) for left, right in zip(old[:3], new[:3]))
         and same(part_uvs(old), part_uvs(new)) and same(part_tangents(old), part_tangents(new))
+        and same(part_coordinates(old), part_coordinates(new))
         for old, new in zip(previous, current)
     )
 
@@ -664,6 +804,14 @@ class SceneCapture:
         self.bake_size = baking.DEFAULT_BAKE_SIZE  # Bake size preference: square, texels
         self.bump_scales = {}  # bumped material key -> the UV scales its bumps were last drawn at
         self.part_areas = {}  # object name -> (its parts, {material key: (surface, UV area)})
+        # object name -> the objects whose space its texture coordinates read (Object coordinates
+        # of a named object): moving either changes them (moved_dependents).
+        self.coordinate_targets = {}
+
+    def moved_dependents(self, moved):
+        """Objects whose texture coordinates change when the objects `moved` move: they read the
+        space of one of them, or moved themselves relative to the object whose space they read."""
+        return {name for name, targets in self.coordinate_targets.items() if name in moved or targets & moved}
 
     def capture(self, depsgraph, dirty_objects, full, materials=None):
         """`dirty_objects`: names whose evaluated geometry may have changed. `materials`: plain
@@ -705,7 +853,9 @@ class SceneCapture:
                     if self.shading.wire:
                         parts = mesh_wire(evaluated, snapshot.materials)
                     else:
-                        parts = mesh_parts(evaluated, snapshot.materials)
+                        targets = set()
+                        parts = mesh_parts(evaluated, snapshot.materials, targets)
+                        self.coordinate_targets[name] = targets
                     if name not in self.meshes or not same_mesh_parts(self.meshes[name], parts):
                         snapshot.meshes[name] = parts
                         self.meshes[name] = parts
@@ -718,6 +868,7 @@ class SceneCapture:
         self.unstreamed = unstreamed
         self.meshes = {name: parts for name, parts in self.meshes.items() if name in seen}
         self.part_areas = {name: areas for name, areas in self.part_areas.items() if name in seen}
+        self.coordinate_targets = {name: t for name, t in self.coordinate_targets.items() if name in seen and t}
         self.apply_bump_scales(snapshot)
         if self.shading.scene_world:
             snapshot.environment = self.capture_environment(depsgraph.scene)
@@ -1000,8 +1151,8 @@ VOLUME_POLL_SECONDS = 0.25  # how often the sync worker checks where the app vol
 def part_key(part):
     """The chunk a part can join: its material, whether it carries normals and whether it carries
     UVs. Smooth and flat parts never share a chunk: one geometry has normals or none; likewise UVs
-    (an image material on a mesh without a UV map has none)."""
-    return part[3], part[1] is not None, part_uvs(part) is not None
+    (an image material on a mesh without a UV map has none) and second texture coordinates."""
+    return part[3], part[1] is not None, part_uvs(part) is not None, part_coordinates(part) is not None
 
 
 class Chunk:
@@ -1133,7 +1284,7 @@ class SceneMirror:
         self.images = {}  # image source -> device-owned array of its texels (2D) or blocks (1D)
         self.image_formats = {}  # image key -> compressed format of its array, None: uncompressed
         self.image_sizes = {}  # image key -> (width, height) of its array, border included
-        self.samplers = {}  # TextureReference -> image2D sampler, shared by every material using it
+        self.samplers = {}  # (TextureReference, attribute slot) -> image2D sampler, shared by every material using it
         self.material_parameters = {}  # material key -> names of the parameters last written
         self.repainted = False  # an image's pixels changed: the world needs a commit
         self.material_models = {}  # material key -> selected cached support
@@ -1243,7 +1394,7 @@ class SceneMirror:
             if (previous_format is None) != (image_format is None):
                 self.replace_samplers(identity)
             else:
-                for texture, handle in self.samplers.items():
+                for (texture, _slot), handle in self.samplers.items():
                     if texture.pixels_key == identity:
                         self.set_sampler_image(handle, identity)
                         if texture.clip:  # the border's share of the image changes with its size
@@ -1255,11 +1406,11 @@ class SceneMirror:
     def replace_samplers(self, identity):
         """Drops the samplers drawing `identity` and writes the materials that used them again, which
         makes new samplers of the image's current subtype."""
-        stale = {texture: handle for texture, handle in self.samplers.items() if texture.pixels_key == identity}
+        stale = {key: handle for key, handle in self.samplers.items() if key[0].pixels_key == identity}
         if not stale:
             return
-        for texture in stale:
-            del self.samplers[texture]
+        for key in stale:
+            del self.samplers[key]
         for key, description in self.material_descriptions.items():
             used = any(texture.pixels_key == identity for _name, texture in getattr(description, "textures", ()))
             if used and key in self.materials:
@@ -1267,18 +1418,19 @@ class SceneMirror:
         for handle in stale.values():
             self.device.release(handle)
 
-    def sampler(self, texture):
-        """The sampler drawing `texture` through the mesh's UVs (vertex.attribute0): image2D, or
-        compressedImage2D for a compressed image; None while its image has no pixels here."""
-        if texture in self.samplers:
-            return self.samplers[texture]
+    def sampler(self, texture, slot=0):
+        """The sampler drawing `texture` through the mesh's texture coordinates vertex.attribute<slot>
+        (texture_graph.channel_slot): image2D, or compressedImage2D for a compressed image; None while
+        its image has no pixels here."""
+        if (texture, slot) in self.samplers:
+            return self.samplers[(texture, slot)]
         if texture.pixels_key not in self.images:
             return None
         device = self.device
         compressed = self.image_formats[texture.pixels_key] is not None
         handle = device.new("Sampler", "compressedImage2D" if compressed else "image2D")
         self.set_sampler_image(handle, texture.pixels_key)
-        device.set(handle, "inAttribute", anari.STRING, "attribute0")
+        device.set(handle, "inAttribute", anari.STRING, f"attribute{slot}")
         device.set(handle, "filter", anari.STRING, texture.interpolation)
         wrap = "clampToEdge" if texture.clip else texture.extension
         device.set(handle, "wrapMode1", anari.STRING, wrap)
@@ -1291,7 +1443,7 @@ class SceneMirror:
         if texture.out_offset is not None:
             device.set(handle, "outOffset", anari.FLOAT32_VEC4, texture.out_offset)
         device.commit(handle)
-        self.samplers[texture] = handle
+        self.samplers[(texture, slot)] = handle
         return handle
 
     def in_transform(self, texture):
@@ -1321,7 +1473,7 @@ class SceneMirror:
         resolved = []
         for name, data_type, value in parameters:
             if data_type == anari.SAMPLER:
-                handle = self.sampler(value)
+                handle = self.sampler(value, channel_slot(getattr(description, "textures", ()), value))
                 if handle is None:
                     if name in constants:
                         resolved.append((name, *constants[name]))
@@ -1390,8 +1542,8 @@ class SceneMirror:
         each edit of their nodes makes a new one (an image keeps its array: it is read only once)."""
         used = {texture.pixels_key for description in self.material_descriptions.values()
                 for _name, texture in getattr(description, "textures", ())}
-        for texture in [t for t in self.samplers if t.source[0] != "image" and t.pixels_key not in used]:
-            self.device.release(self.samplers.pop(texture))
+        for key in [k for k in self.samplers if k[0].source[0] != "image" and k[0].pixels_key not in used]:
+            self.device.release(self.samplers.pop(key))
         for identity in [i for i in self.images if i[0][0] != "image" and i not in used]:
             self.device.release(self.images.pop(identity))
             self.image_sizes.pop(identity, None)
@@ -1422,6 +1574,9 @@ class SceneMirror:
                 arrays.append(("vertex.normal", anari.FLOAT32_VEC3, normals, 12))
             if uvs is not None:  # read by the image's sampler (inAttribute attribute0)
                 arrays.append(("vertex.attribute0", anari.FLOAT32_VEC2, uvs, 8))
+            second = part_coordinates(part)
+            if second is not None:  # read by samplers of the material's second channel (attribute1)
+                arrays.append(("vertex.attribute1", anari.FLOAT32_VEC2, second, 8))
             tangents = part_tangents(part)
             if tangents is not None:  # read by a normal map
                 arrays.append(("vertex.tangent", anari.FLOAT32_VEC4, tangents, 16))
@@ -1524,8 +1679,8 @@ class SceneMirror:
         if not chunk.members:
             self.chunks.remove(chunk)
             return
-        material, smooth, _textured = chunk.key
-        positions, normals, indices, uvs, tangents = [], [], [], [], []
+        material, smooth, _textured, _coordinates = chunk.key
+        positions, normals, indices, uvs, tangents, second = [], [], [], [], [], []
         offset = 0
         for name, index in chunk.members:
             part = self.parts[name][index]
@@ -1535,6 +1690,8 @@ class SceneMirror:
             mirrored = np.linalg.det(rotation) < 0
             if part_uvs(part) is not None:  # one material: every member has UVs or none has
                 uvs.append(part_uvs(part))
+            if part_coordinates(part) is not None:  # object-space coordinates: kept as they are
+                second.append(part_coordinates(part))
             if part_tangents(part) is not None:
                 # Tangents follow the surface like positions; a mirroring transform flips handedness.
                 turned = part_tangents(part)[:, :3] @ rotation.T
@@ -1558,10 +1715,15 @@ class SceneMirror:
             np.ascontiguousarray(np.concatenate(indices), dtype=np.uint32),
             material,
         )
-        if len(uvs) == len(chunk.members):
-            merged += (np.ascontiguousarray(np.concatenate(uvs), dtype=np.float32),)
-            if len(tangents) == len(chunk.members):
-                merged += (np.ascontiguousarray(np.concatenate(tangents), dtype=np.float32),)
+        def joined(arrays):
+            """Every member's array joined; None unless every member has one (one material)."""
+            if len(arrays) != len(chunk.members):
+                return None
+            return np.ascontiguousarray(np.concatenate(arrays), dtype=np.float32)
+
+        textured = (joined(uvs), joined(tangents), joined(second))
+        if any(item is not None for item in textured):
+            merged += textured
         chunk.entry = self.build_group([merged])
         chunk.instance = self.device.new("Instance", "transform")
         self.device.set(chunk.instance, "group", anari.GROUP, chunk.entry[0])

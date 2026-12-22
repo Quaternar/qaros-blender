@@ -147,6 +147,29 @@ class RenderedTextureTests(unittest.TestCase):
         self.assertGreater(left[0], left[2] + 20)
         self.assertGreater(right[2], right[0] + 20)
 
+    def test_object_coordinates_render_through_the_second_attribute(self):
+        """Base Color reads Object coordinates mirrored by a Mapping while Roughness reads the UV map:
+        the backend samples vertex.attribute1, and the halves swap sides."""
+        def setup(tree, shader):
+            node = image_node(tree, halves("Halves", (1, 0, 0, 1), (0, 0, 1, 1)))
+            coordinates = tree.nodes.new("ShaderNodeTexCoord")
+            mapping = tree.nodes.new("ShaderNodeMapping")
+            mapping.inputs["Scale"].default_value = (-0.5, 0.5, 1.0)
+            mapping.inputs["Location"].default_value = (0.5, 0.5, 0.0)
+            tree.links.new(coordinates.outputs["Object"], mapping.inputs["Vector"])
+            tree.links.new(mapping.outputs["Vector"], node.inputs["Vector"])
+            tree.links.new(node.outputs["Color"], shader.inputs["Base Color"])
+            rough = image_node(tree, uniform("Rough", (0.5, 0.5, 0.5, 1.0)))
+            tree.links.new(rough.outputs["Color"], shader.inputs["Roughness"])
+
+        def inspect(mirror):  # a matte backend (Helide) draws no roughness image: no attribute0 sampler
+            self.assertIn(1, {slot for _texture, slot in mirror.samplers})
+        self.scene(setup)
+        img = self.render(inspect)
+        left, right = self.left(img)[:, :, :3].mean(axis=(0, 1)), self.right(img)[:, :, :3].mean(axis=(0, 1))
+        self.assertGreater(left[2], left[0] + 20)
+        self.assertGreater(right[0], right[2] + 20)
+
     def test_an_inverted_image_renders_as_the_inverse_image(self):
         """Invert between image and Base Color (the sampler's output transform) renders as an image
         holding the inverted colours."""

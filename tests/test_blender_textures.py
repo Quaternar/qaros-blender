@@ -15,6 +15,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
 from qaros_anari import anari, blender_support, block_compression, materials, sync, textures  # noqa: E402
+from qaros_anari.texture_graph import Coordinates  # noqa: E402
 
 # One capture reads every image: these tests check what is read, not when (the read budget has
 # its own tests, DeferredReadTests in test_blender_textures.py).
@@ -680,17 +681,161 @@ class GltfTests(unittest.TestCase):
         self.assertEqual((normal.source[1], normal.encoding), ("Normal", "linear"))
         self.assertEqual(description.warnings, ())
 
-    def test_images_on_two_named_uv_maps_still_warn(self):
+    def test_images_on_two_named_uv_maps_read_one_attribute_each(self):
         material = textured_material("Tex", image("Checker"), uv_map="First")
-        tree = material.node_tree
-        rough = tree.nodes.new("ShaderNodeTexImage")
-        rough.image = image("Rough")
-        uv = tree.nodes.new("ShaderNodeUVMap")
-        uv.uv_map = "Second"
-        tree.links.new(uv.outputs["UV"], rough.inputs["Vector"])
-        tree.links.new(rough.outputs["Color"], tree.nodes["Principled BSDF"].inputs["Roughness"])
+        image_on_uv_map(material, "Rough", "Second", "Roughness")
+        description = materials.material_description(material)
+        self.assertEqual(description.warnings, ())
+        obj = plane("Plane", material)
+        obj.data.uv_layers.new(name="Second")
+        obj.data.uv_layers[0].name = "First"
+        obj.data.uv_layers["Second"].uv.foreach_set("vector", np.full(8, 0.25, dtype=np.float32))
+        bpy.context.view_layer.update()
+        (part,) = sync.mesh_parts(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()), {})
+        self.assertEqual(sorted(map(tuple, sync.part_uvs(part).round(3))), [(0, 0), (0, 1), (1, 0), (1, 1)])
+        np.testing.assert_allclose(sync.part_coordinates(part), 0.25)
+
+    def test_images_on_three_uv_maps_warn(self):
+        material = textured_material("Tex", image("Checker"), uv_map="First")
+        image_on_uv_map(material, "Rough", "Second", "Roughness")
+        image_on_uv_map(material, "Metal", "Third", "Metallic")
         self.assertEqual(materials.material_description(material).warnings,
-                         ("Images read different UV maps; all are drawn through First.",))
+                         ("Images read 3 different texture coordinates; those past the first 2 are drawn "
+                          "through the first.",))
+
+
+def image_on_uv_map(material, name, uv_map, socket):
+    """An Image Texture `name` reading UV map `uv_map` into the Principled input `socket`."""
+    tree = material.node_tree
+    texture = tree.nodes.new("ShaderNodeTexImage")
+    texture.image = image(name)
+    uv = tree.nodes.new("ShaderNodeUVMap")
+    uv.uv_map = uv_map
+    tree.links.new(uv.outputs["UV"], texture.inputs["Vector"])
+    tree.links.new(texture.outputs["Color"], tree.nodes["Principled BSDF"].inputs[socket])
+    return texture
+
+
+def texture_coordinates(material, output, projection="FLAT", mapping_scale=None, target=None):
+    """The material's Image Texture reading Texture Coordinate `output` (through a Mapping that
+    scales by `mapping_scale`), in `projection`."""
+    texture = image_node(material)
+    texture.projection = projection
+    coordinates = node(material, "ShaderNodeTexCoord")
+    coordinates.object = target
+    vector = coordinates.outputs[output]
+    if mapping_scale is not None:
+        mapping = node(material, "ShaderNodeMapping")
+        mapping.inputs["Scale"].default_value = mapping_scale
+        link(material, vector, mapping.inputs["Vector"])
+        vector = mapping.outputs["Vector"]
+    link(material, vector, texture.inputs["Vector"])
+    return texture
+
+
+class CoordinateTests(unittest.TestCase):
+    """Generated and Object coordinates, and Sphere, Tube and Box projection, computed per vertex as
+    Cycles computes them per pixel (Quaternar/Quaternar#861)."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.material = textured_material("Tex", image("Checker"))
+
+    def values(self, obj):
+        bpy.context.view_layer.update()
+        (part,) = sync.mesh_parts(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()), {})
+        return part, sync.part_uvs(part)
+
+    def test_generated_spans_the_texture_space(self):
+        texture_coordinates(self.material, "Generated")
+        description = materials.material_description(self.material)
+        self.assertEqual(description.warnings, ())
+        self.assertEqual(description.base_color_texture.coordinates, Coordinates("generated", "", None, "FLAT"))
+        self.assertIsNone(description.base_color_texture.in_transform)
+        part, values = self.values(plane("Plane", self.material))
+        np.testing.assert_allclose(values, (part[0][:, :2] + 1.0) * 0.5, atol=1e-6)
+
+    def test_object_coordinates_go_through_the_mapping(self):
+        texture_coordinates(self.material, "Object", mapping_scale=(0.5, 2.0, 1.0))
+        part, values = self.values(plane("Plane", self.material))
+        np.testing.assert_allclose(values, part[0][:, :2] * (0.5, 2.0), atol=1e-6)
+
+    def test_object_coordinates_of_another_object_follow_both_transforms(self):
+        empty = bpy.data.objects.new("Empty", None)
+        bpy.context.collection.objects.link(empty)
+        empty.location = (1.0, 0.0, 0.0)
+        texture_coordinates(self.material, "Object", target=empty)
+        obj = plane("Plane", self.material, location=(0.0, 3.0, 0.0))
+        part, values = self.values(obj)
+        np.testing.assert_allclose(values, part[0][:, :2] + (-1.0, 3.0), atol=1e-6)
+        capture = sync.SceneCapture()
+        capture.capture(bpy.context.evaluated_depsgraph_get(), (), True)
+        self.assertEqual(capture.moved_dependents({"Empty"}), {"Plane"})
+        self.assertEqual(capture.moved_dependents({"Plane"}), {"Plane"})
+        self.assertEqual(capture.moved_dependents({"Other"}), set())
+
+    def test_sphere_projection_wraps_without_spanning_the_seam(self):
+        texture_coordinates(self.material, "Generated", projection="SPHERE")
+        bpy.ops.mesh.primitive_uv_sphere_add()
+        sphere = bpy.context.active_object
+        sphere.data.materials.append(self.material)
+        part, values = self.values(sphere)
+        spans = np.ptp(values[part[2].astype(np.int64)][:, :, 0], axis=1)
+        self.assertLess(spans.max(), 0.5, "a triangle interpolates across the seam")
+        east = np.argmin(np.linalg.norm(part[0] - (1.0, 0.0, 0.0), axis=1))
+        np.testing.assert_allclose((values[east, 0] % 1.0, values[east, 1]), (0.25, 0.5), atol=1e-6)
+        north = np.argmax(part[0][:, 2])
+        self.assertAlmostEqual(float(values[north, 1]), 1.0, places=5)
+
+    def test_tube_projection_reads_height_along_z(self):
+        texture_coordinates(self.material, "Generated", projection="TUBE")
+        bpy.ops.mesh.primitive_cylinder_add(depth=2.0)
+        cylinder = bpy.context.active_object
+        cylinder.data.materials.append(self.material)
+        part, values = self.values(cylinder)
+        side = np.abs(part[0][:, 2]) > 0.99
+        np.testing.assert_allclose(values[side, 1], (part[0][side, 2] + 1.0) * 0.5, atol=1e-6)
+
+    def test_box_projection_maps_each_face_onto_its_side(self):
+        texture_coordinates(self.material, "Generated", projection="BOX")
+        bpy.ops.mesh.primitive_cube_add()
+        cube = bpy.context.active_object
+        cube.data.materials.append(self.material)
+        part, values = self.values(cube)
+        self.assertGreater(len(part[0]), 8, "sides meeting at an edge read different texels")
+        np.testing.assert_allclose(values.min(), 0.0, atol=1e-6)
+        np.testing.assert_allclose(values.max(), 1.0, atol=1e-6)
+        triangles = part[2].astype(np.int64)
+        top = np.unique(triangles[(part[0][triangles][:, :, 2] > 0.99).all(axis=1)])
+        generated = (part[0][top] + 1.0) * 0.5
+        # Cycles' Box: a side facing +Z reads (1 - y, x).
+        np.testing.assert_allclose(values[top], np.stack([1.0 - generated[:, 1], generated[:, 0]], axis=1), atol=1e-6)
+
+    def test_box_blend_is_noted(self):
+        texture_coordinates(self.material, "Generated", projection="BOX").projection_blend = 0.3
+        self.assertIn("Base Color: Box projection Blend is drawn as 0 (one side per face).",
+                      materials.material_description(self.material).warnings)
+
+    def test_normal_coordinates_are_still_not_streamed(self):
+        texture_coordinates(self.material, "Normal")
+        description = materials.material_description(self.material)
+        self.assertIsNone(description.base_color_texture)
+        self.assertTrue(any("Normal" in w for w in description.warnings), description.warnings)
+
+    def test_uv_and_generated_images_send_two_attributes(self):
+        texture_coordinates(self.material, "Generated")
+        image_on_uv_map(self.material, "Rough", "UVMap", "Roughness")
+        device = TextureDevice()
+        plane("Plane", self.material)
+        bpy.context.view_layer.update()
+        sync.SceneMirror(device, None).apply(sync.SceneCapture().capture(bpy.context.evaluated_depsgraph_get(), (), True))
+        (geometry,) = device.of_kind("Geometry")
+        self.assertIn("vertex.attribute1", device.objects[geometry]["parameters"])
+        (material,) = device.of_kind("Material")
+        parameters = device.objects[material]["parameters"]
+        attribute = {name: device.objects[parameters[name]]["parameters"]["inAttribute"]
+                     for name in ("baseColor", "roughness")}
+        self.assertEqual(attribute, {"baseColor": "attribute1", "roughness": "attribute0"})
 
 
 def saved(folder, name, rgba, size=(4, 4), file_format="PNG", depth="8", float_buffer=False):
@@ -1225,7 +1370,7 @@ class MirrorTests(unittest.TestCase):
     def test_merged_chunks_keep_their_uvs_and_share_one_sampler(self):
         device = TextureDevice()
         mirror = self.apply(device, sync.BATCH_MIN_OBJECTS)
-        self.assertEqual([chunk.key for chunk in mirror.chunks], [("Tex", False, True)])
+        self.assertEqual([chunk.key for chunk in mirror.chunks], [("Tex", False, True, False)])
         self.assertEqual(len(device.of_kind("Sampler")), 1)
         geometry = next(h for h in mirror.chunks[0].entry[1] if device.objects[h]["kind"] == "Geometry")
         self.assertIn("vertex.attribute0", device.objects[geometry]["parameters"])
