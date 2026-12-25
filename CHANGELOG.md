@@ -8,6 +8,8 @@ to `bl_info["version"]`, and the release tag `vX.Y.Z`; how a version is released
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-25
+
 ### Fixed
 
 - The headset's **Blender** panel made narrower no longer hides tabs past its right edge: tabs and
