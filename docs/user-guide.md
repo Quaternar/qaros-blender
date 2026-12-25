@@ -159,6 +159,9 @@ for every user.
 - With **Object selection**, a gesture never moves the view. With nothing selected, or a one-hand
   drag that does not start on the selected object (empty space, another object, a panel's title
   bar), it does nothing, and Blender's console says why.
+- In the Visualizer, these gestures come from its simulated hand: hold **Space**, point, and press
+  the left button briefly to click (a pinch shorter than 0.3 s) or hold it to drag. The mouse alone
+  is the Visualizer's own control and moves the view: its clicks carry no aim and select nothing.
 - While a hand pinches for a click, and for a moment after, its ray turns solid green; then it is
   the dotted white pointer again. A drag or two-hand gesture draws a darker green.
 - The selected object is outlined in the headset as in Blender's viewport, in Blender's orange,

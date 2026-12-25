@@ -121,8 +121,13 @@ streamed at once (add-on preference **Users**).
 | Edit in Blender: recolour a material, add a **Boolean** cut-away, move a section | Blender | the change shows in the room within a moment |
 
 The sections are **Fan**, **Compressor**, **Combustion chamber**, **Turbine**, **Exhaust** and
-**Frame and shaft**. With the Visualizer's simulated hand, aim at the upper part of a section: its
-pointing ray runs a little below the mouse.
+**Frame and shaft**.
+
+In the Visualizer, select and pull sections with its simulated hand: hold **Space**, point, and
+press the left button briefly (a click is a pinch shorter than 0.3 s) or hold it to drag. The mouse
+alone moves the view of the whole engine, as everywhere in the Visualizer: its clicks carry no aim,
+so they select nothing. Aim at the upper part of a section: the hand's ray runs a little below the
+mouse.
 
 ## If something is off
 
