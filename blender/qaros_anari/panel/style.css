@@ -65,15 +65,17 @@ header,
   font-size: 15px;
 }
 
+/* A panel made narrower than its buttons wraps them onto another row: none may hide past the edge. */
 .tabs,
 .segments {
   display: flex;
+  flex-wrap: wrap;
   gap: 3px;
 }
 
 .tabs button,
 .segments button {
-  flex: 1;
+  flex: 1 0 auto;
 }
 
 .segments button {

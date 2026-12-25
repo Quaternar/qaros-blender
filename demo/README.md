@@ -115,7 +115,7 @@ streamed at once (add-on preference **Users**).
 | **Object** tab → Location, Rotation | panel | moves or turns the selected section precisely |
 | **Material** tab | panel | changes the colour, roughness or metallic of the selected section's material |
 | **Undo** / **Redo** | panel, top right | puts sections back, step by step |
-| Click empty space | headset | clears the selection |
+| Click empty space | headset | keeps the selection (a pinch on the panel must not take it away); deselect in Blender |
 | Two-hand pinch and pull | headset | scales and turns the view of the whole engine |
 | Drag the **Blender** panel by its title bar | headset or Visualizer | the panel moves on its own; the engine stays |
 | Edit in Blender: recolour a material, add a **Boolean** cut-away, move a section | Blender | the change shows in the room within a moment |
